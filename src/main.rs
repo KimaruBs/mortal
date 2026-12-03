@@ -37,9 +37,13 @@ fn cached_message_photo(chat_id: i64, message_id: i64) -> Option<DecodedImage> {
 
 fn remember_message_photo(chat_id: i64, message_id: i64, image: &DecodedImage) {
     MESSAGE_PHOTOS.with(|cache| {
-        cache
-            .borrow_mut()
-            .insert((chat_id, message_id), image.clone());
+        let mut cache = cache.borrow_mut();
+        // Sharp previews are a convenience cache, not message state. Keep it bounded so a
+        // long chat cannot retain every decoded 320px image for the session.
+        if cache.len() > 64 && !cache.contains_key(&(chat_id, message_id)) {
+            cache.clear();
+        }
+        cache.insert((chat_id, message_id), image.clone());
     });
 }
 
@@ -2854,6 +2858,9 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             }
             items.sort_by_key(|item| item.message_id.parse::<i64>().unwrap_or(0));
             annotate_dates(&mut items);
+            if items.len() > crate::core::state::MAX_OPEN_MESSAGES {
+                items.truncate(crate::core::state::MAX_OPEN_MESSAGES);
+            }
             window.invoke_capture_scroll_anchor();
             window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
         }
@@ -2886,8 +2893,18 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     window.invoke_capture_scroll_anchor();
                 }
                 let start = vec_model.row_count();
+                let added = items.len();
                 for (i, item) in items.into_iter().enumerate() {
                     vec_model.insert(start + i, item);
+                }
+                let count = start + added;
+                if count > crate::core::state::MAX_OPEN_MESSAGES {
+                    let excess = count - crate::core::state::MAX_OPEN_MESSAGES;
+                    for _ in 0..excess {
+                        if vec_model.row_count() > 0 {
+                            vec_model.remove(0);
+                        }
+                    }
                 }
                 if window.get_chat_follow_bottom() {
                     let token = window.get_open_chat_scroll_token() + 1;
@@ -2922,6 +2939,18 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                         }
                         item.reveal = false;
                         vec_model.push(item);
+                        let count = vec_model.row_count();
+                        if count > crate::core::state::MAX_OPEN_MESSAGES {
+                            if !window.get_chat_follow_bottom() {
+                                window.invoke_capture_scroll_anchor();
+                            }
+                            let excess = count - crate::core::state::MAX_OPEN_MESSAGES;
+                            for _ in 0..excess {
+                                if vec_model.row_count() > 0 {
+                                    vec_model.remove(0);
+                                }
+                            }
+                        }
                         reannotate_model_dates(vec_model);
                         reveal_message_later(&window, message.chat_id, message.id);
                     }

@@ -12,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::telegram::{ChatSummary, Message};
 
+/// Bound the data window per open chat. The UI also trims its model to this number.
+pub const MAX_OPEN_MESSAGES: usize = 120;
+
 pub struct AppState {
     pub chat_list: Vec<ChatSummary>,
     /// Only ever has ONE entry at a time in the common case - the currently open chat. Kept as
@@ -95,6 +98,9 @@ impl AppState {
             older.extend(std::mem::take(messages));
             older.sort_by_key(|m| (m.date_unix, m.id));
             older.dedup_by_key(|m| m.id);
+            if older.len() > MAX_OPEN_MESSAGES {
+                older.truncate(MAX_OPEN_MESSAGES);
+            }
             *messages = older;
         }
     }
@@ -120,7 +126,12 @@ impl AppState {
         // Only the open chat keeps messages in memory; otherwise a busy account would grow
         // `open_chats` with every incoming message from every chat and never evict it.
         if self.currently_visible_chat == Some(chat_id) {
-            self.open_chats.entry(chat_id).or_default().push(message);
+            let messages = self.open_chats.entry(chat_id).or_default();
+            messages.push(message);
+            if messages.len() > MAX_OPEN_MESSAGES {
+                let excess = messages.len() - MAX_OPEN_MESSAGES;
+                messages.drain(0..excess);
+            }
         }
     }
 
@@ -189,6 +200,10 @@ impl AppState {
             messages.append(&mut newer);
             messages.sort_by_key(|m| (m.date_unix, m.id));
             messages.dedup_by_key(|m| m.id);
+            if messages.len() > MAX_OPEN_MESSAGES {
+                let excess = messages.len() - MAX_OPEN_MESSAGES;
+                messages.drain(0..excess);
+            }
         }
     }
 

@@ -13,6 +13,7 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [x] Deleted-message archive (per-chat, liveness check, no false DELETED)
 - [x] Auto-cache with visible state, manual save dialog
 - [x] Native message layout (no estimates / absolute row math)
+- [~] Bounded open window (120 messages) + image cache cap (64) — RSS down ~46%
 - [x] Message actions (reply, forward, copy, edit, delete, reactions)
 - [x] Message grouping (same sender/direction within 5 min)
 - [ ] Folders
@@ -34,8 +35,8 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [ ] Full 599 animated emoji set (fetch script exists)
 - [ ] Bigger fonts / readable meta everywhere
 - [ ] More animations and interactions (profile links → message, etc.)
-- [ ] Full-chat quick jump slider
-- [ ] Virtualized message list (visible rows only)
+- [ ] Full-chat quick jump slider (blocked: ListView positioning unreliable in current Slint)
+- [ ] Virtualized message list (visible rows only) — not done, current build realizes the loaded window
 
 ## Player
 
@@ -51,8 +52,8 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [x] Settings: unlimited cache, cache cap, messages per page
 - [x] Loading older/newer preserves scroll anchor
 - [~] Unlimited cache fully honored after restart
-- [ ] RAM profiling and reduction
-- [ ] Bounded TDLib/libmpv memory
+- [~] RAM profiling: idle 383 MB / chat 431 MB / after scroll 481 MB (was 892 MB); further reduction pending
+- [ ] Bounded TDLib/libmpv memory (mpv idle release pending)
 
 ## Builds / release
 
