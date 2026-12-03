@@ -261,6 +261,7 @@ mod tests {
             unread_count: 0,
             last_message_preview: String::new(),
             last_message_date: 0,
+            last_message_id: 0,
             last_message_outgoing: false,
             avatar: None,
             avatar_file_id: None,

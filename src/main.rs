@@ -4,6 +4,8 @@
 
 mod cache;
 mod core;
+mod emoji;
+mod emoji_assets;
 mod platform;
 mod storage;
 mod telegram;
@@ -75,6 +77,8 @@ struct ChatRow {
     initial: String,
     time_label: String,
     last_message_date: i64,
+    last_message_id: i64,
+    last_message_outgoing: bool,
     is_muted: bool,
     is_pinned: bool,
     last_read_outbox: i64,
@@ -132,9 +136,30 @@ fn install_panic_hook() {
     }));
 }
 
+/// The system usually provides Noto Color Emoji as COLRv1, but the renderer's color path
+/// handles COLRv0/bitmap glyphs. Bundling Twemoji Mozilla (COLRv0) gives the same colorful
+/// emoji on Linux and Windows instead of falling back to monochrome outlines.
+fn register_bundled_emoji_font() {
+    use slint::fontique_012::fontique;
+    const TWEMOJI: &[u8] = include_bytes!("../assets/MortalSansEmoji.ttf");
+    let mut collection = slint::fontique_012::shared_collection();
+    let blob = fontique::Blob::new(std::sync::Arc::new(TWEMOJI.to_vec()));
+    let fonts = collection.register_fonts(blob, None);
+    if fonts.is_empty() {
+        log::warn!("bundled Twemoji font could not be registered");
+        return;
+    }
+    collection.set_generic_families(
+        fontique::GenericFamily::Emoji,
+        fonts.iter().map(|(family, _)| *family),
+    );
+    log::info!("bundled Mortal Sans Emoji (Apple Color Emoji + Noto Sans) registered");
+}
+
 fn main() {
     install_panic_hook();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    register_bundled_emoji_font();
 
     let runtime: &'static tokio::runtime::Runtime = Box::leak(Box::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -264,8 +289,18 @@ fn install_wrapper_preview(window: &AppWindow) {
             sender_name: "Alice".into(),
             text: slint::SharedString::default(),
             text_columns: 20,
+            is_big_emoji: false,
+            big_emoji_size: 0,
+            big_emoji_width: 0,
+            big_emoji_count: 0,
+            big_emoji_0: slint::Image::default(),
+            big_emoji_1: slint::Image::default(),
+            big_emoji_2: slint::Image::default(),
             is_outgoing: id % 2 == 0,
             time_label: "12:00".into(),
+            date_unix: 0,
+            show_sender: true,
+            grouped: false,
             is_read: true,
             sending: slint::SharedString::default(),
             views_label: slint::SharedString::default(),
@@ -306,8 +341,6 @@ fn install_wrapper_preview(window: &AppWindow) {
             date_label: "Today".into(),
             show_date: false,
             photo_loading: false,
-            row_height: 60,
-            row_y: 0,
             reveal: true,
         }
     }
@@ -389,13 +422,39 @@ fn install_wrapper_preview(window: &AppWindow) {
 
     let mut photo = base(7);
     photo.has_photo = preview.is_some();
-    photo.photo = preview.unwrap_or_default();
+    photo.photo = preview.clone().unwrap_or_default();
     photo.photo_aspect = 1.0;
     photo.media_file_id = 46;
     photo.media_kind = "photo".into();
     photo.media_size_label = "2.4 MB".into();
     photo.text = "Photo with caption".into();
     items.push(photo);
+
+    if std::env::var_os("TG_TEST_MEDIA_LAYOUT").is_some() {
+        let mut bare = base(8);
+        bare.has_photo = preview.is_some();
+        bare.photo = preview.clone().unwrap_or_default();
+        bare.photo_aspect = 1.0;
+        bare.media_kind = "photo".into();
+        bare.text = "".into();
+        items.push(bare);
+
+        let mut long_caption = base(10);
+        long_caption.has_photo = preview.is_some();
+        long_caption.photo = preview.clone().unwrap_or_default();
+        long_caption.photo_aspect = 1.0;
+        long_caption.media_kind = "photo".into();
+        long_caption.text = "A longer photo caption that wraps to several lines without turning the image into a tall card, and still keeps the time and ticks compact.".into();
+        items.push(long_caption);
+
+        let mut sticker = base(9);
+        sticker.has_photo = preview.is_some();
+        sticker.photo = preview.unwrap_or_default();
+        sticker.photo_aspect = 1.0;
+        sticker.media_kind = "sticker".into();
+        sticker.text = "".into();
+        items.push(sticker);
+    }
 
     if std::env::var_os("TG_TEST_WIDTHS").is_some() {
         items.clear();
@@ -485,6 +544,94 @@ fn install_wrapper_preview(window: &AppWindow) {
         items.push(voice_long);
     }
 
+    if std::env::var_os("TG_TEST_SPACING").is_some() {
+        items.clear();
+        let mut out1 = base(30);
+        out1.is_outgoing = true;
+        out1.sender_name = String::new().into();
+        out1.text = "First short outgoing message".into();
+        out1.text_columns = text_max_columns(&out1.text);
+        out1.time_label = "12:00".into();
+        items.push(out1);
+        let mut out2 = base(31);
+        out2.is_outgoing = true;
+        out2.sender_name = String::new().into();
+        out2.text = "Second short outgoing message".into();
+        out2.text_columns = text_max_columns(&out2.text);
+        out2.time_label = "12:01".into();
+        items.push(out2);
+        let mut in1 = base(32);
+        in1.is_outgoing = false;
+        in1.sender_name = "Alice".into();
+        in1.text = "First short incoming message".into();
+        in1.text_columns = text_max_columns(&in1.text);
+        in1.time_label = "12:02".into();
+        items.push(in1);
+        let mut in2 = base(33);
+        in2.is_outgoing = false;
+        in2.sender_name = "Alice".into();
+        in2.text = "Second short incoming message".into();
+        in2.text_columns = text_max_columns(&in2.text);
+        in2.time_label = "12:03".into();
+        items.push(in2);
+    }
+
+    if std::env::var_os("TG_TEST_LAYOUT_STRESS").is_some() {
+        items.clear();
+        let mut live1 = base(40);
+        live1.is_outgoing = true;
+        live1.sender_name = String::new().into();
+        live1.text = "Live own message".into();
+        live1.text_columns = text_max_columns(&live1.text);
+        live1.time_label = "08:14".into();
+        items.push(live1);
+
+        let mut live2 = base(41);
+        live2.is_outgoing = true;
+        live2.sender_name = String::new().into();
+        live2.text = "Second live own message".into();
+        live2.text_columns = text_max_columns(&live2.text);
+        live2.time_label = "08:15".into();
+        items.push(live2);
+
+        let long_out = "This is a long outgoing live message that must wrap without overlapping the next bubble or touching the scrollbar. https://example.com/long/path/without/spaces";
+        let mut live3 = base(42);
+        live3.is_outgoing = true;
+        live3.sender_name = String::new().into();
+        live3.text = long_out.into();
+        live3.text_columns = text_max_columns(long_out);
+        live3.time_label = "08:16".into();
+        items.push(live3);
+
+        let mut deleted1 = base(43);
+        deleted1.is_outgoing = true;
+        deleted1.sender_name = String::new().into();
+        deleted1.text = "Genuine deleted message".into();
+        deleted1.text_columns = text_max_columns(&deleted1.text);
+        deleted1.time_label = "08:17".into();
+        deleted1.is_deleted = true;
+        items.push(deleted1);
+
+        let mut incoming = base(44);
+        incoming.is_outgoing = false;
+        incoming.sender_name = "Alice".into();
+        incoming.text = "Long incoming message with several words to verify that the bubble keeps a sane width and does not overlap the next row.".into();
+        incoming.text_columns = text_max_columns(&incoming.text);
+        incoming.time_label = "08:18".into();
+        items.push(incoming);
+
+        let mut deleted_old = base(45);
+        deleted_old.is_outgoing = false;
+        deleted_old.sender_name = "Alice".into();
+        deleted_old.text = "Second archived deletion from an older date".into();
+        deleted_old.text_columns = text_max_columns(&deleted_old.text);
+        deleted_old.time_label = "08:19".into();
+        deleted_old.date_key = "2026-12-01".into();
+        deleted_old.date_label = "Yesterday".into();
+        deleted_old.is_deleted = true;
+        items.push(deleted_old);
+    }
+
     if std::env::var_os("TG_TEST_VOICE_ONLY").is_some() {
         items.retain(|item| item.is_service || item.is_voice);
     }
@@ -498,15 +645,29 @@ fn install_wrapper_preview(window: &AppWindow) {
             item.local_path = "/tmp/opencode/voice10.mp3".into();
         }
     }
-    let mut model = Vec::<MessageItem>::new();
-    for mut item in items {
-        item.row_height = message_item_height(&item);
-        if std::env::var_os("TG_TRACE_ROWS").is_some() {
-            log::warn!("row_estimate id={} height={}", item.message_id, item.row_height);
+    if std::env::var_os("TG_TEST_BIG_EMOJI").is_some() {
+        for (id, text, outgoing, time) in [
+            (9001, "\u{1F600}", false, "12:01"),
+            (9002, "\u{1F389}\u{1F525}", true, "12:02"),
+            (9003, "\u{2764}\u{FE0F}\u{1F600}\u{1F525}", false, "12:03"),
+            (9004, "Inline \u{1F389}\u{2764}\u{FE0F}\u{1F600} exact art", false, "12:04"),
+            (9005, "Outgoing \u{1F525}\u{1F44D}\u{1F60D}", true, "12:05"),
+        ] {
+            let mut item = base(id);
+            item.text = text.into();
+            item.text_columns = text_max_columns(text);
+            item.is_outgoing = outgoing;
+            item.time_label = time.into();
+            item.date_key = "2026-12-03".into();
+            item.date_label = "Today".into();
+            apply_big_emoji(&mut item);
+            items.push(item);
         }
+    }
+    let mut model = Vec::<MessageItem>::new();
+    for item in items {
         model.push(item);
     }
-    layout_message_rows(&mut model);
     window.set_screen(window.global::<Screens>().get_main());
     // Numeric chat id so the same manual-download marker path used in production is exercised.
     window.set_open_chat_id("1".into());
@@ -585,8 +746,18 @@ fn install_inline_preview(window: &AppWindow, path: &str, kind: &str) {
         sender_name: "Alice".into(),
         text: if kind == "audio" { "Inline audio track".into() } else { slint::SharedString::default() },
         text_columns: 20,
+        is_big_emoji: false,
+        big_emoji_size: 0,
+        big_emoji_width: 0,
+        big_emoji_count: 0,
+        big_emoji_0: slint::Image::default(),
+        big_emoji_1: slint::Image::default(),
+        big_emoji_2: slint::Image::default(),
         is_outgoing: false,
         time_label: "12:00".into(),
+        date_unix: 0,
+        show_sender: true,
+        grouped: false,
         is_read: true,
         sending: slint::SharedString::default(),
         views_label: slint::SharedString::default(),
@@ -634,13 +805,9 @@ fn install_inline_preview(window: &AppWindow, path: &str, kind: &str) {
         date_label: "Today".into(),
         show_date: true,
         photo_loading: false,
-        row_height: if kind == "video_note" { 240 } else { 88 },
-        row_y: 0,
         reveal: true,
     };
-    item.row_height = message_item_height(&item);
-    let mut model = vec![item];
-    layout_message_rows(&mut model);
+    let model = vec![item];
 
     window.set_screen(window.global::<Screens>().get_main());
     window.set_open_chat_id("1".into());
@@ -701,7 +868,6 @@ fn apply_theme(window: &AppWindow, mode: i32) {
 }
 
 fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
-    wire_row_measurement(window);
 
     let weak = window.as_weak();
     window.on_player_toggle(move || {
@@ -824,7 +990,6 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
             window.set_open_chat_avatar(selected.map(|c| c.avatar).unwrap_or_default());
             clear_message_photos();
             window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::default())));
-            window.set_open_chat_preserve_scroll(0);
             window.set_editing_message_id("".into());
             window.set_reply_to_id("".into());
             window.set_reply_preview("".into());
@@ -956,6 +1121,93 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
     });
 
     let weak = window.as_weak();
+    window.on_composer_paste({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(mut clipboard) = arboard::Clipboard::new() else { return };
+
+            match clipboard.get_image() {
+                Ok(image) => {
+                log::debug!("composer paste image {}x{}", image.width, image.height);
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let path = std::env::temp_dir().join(format!("mortal-paste-{stamp}.png"));
+                let Some(buffer) = image::RgbaImage::from_raw(
+                    image.width as u32,
+                    image.height as u32,
+                    image.bytes.into_owned(),
+                ) else {
+                    return;
+                };
+                if buffer.save(&path).is_err() {
+                    return;
+                }
+                let reply_to = window.get_reply_to_id().parse::<i64>().ok();
+                fire(
+                    &app,
+                    UiCommand::SendMedia {
+                        chat_id,
+                        path: path.to_string_lossy().into_owned(),
+                        kind: MediaKind::Photo,
+                        reply_to,
+                    },
+                );
+                return;
+                }
+                Err(error) => {
+                    log::debug!("composer clipboard has no image: {error}");
+                }
+            }
+
+            // Text paste is handled by TextInput.paste() in Slint; only images need Rust.
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_composer_paste_text(move |cursor: i32, anchor: i32| {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(mut clipboard) = arboard::Clipboard::new() else { return };
+        let Ok(text) = clipboard.get_text() else { return };
+        if text.is_empty() {
+            return;
+        }
+        let draft = window.get_draft_text().to_string();
+        let clamp = |offset: i32| {
+            let mut pos = offset.max(0) as usize;
+            pos = pos.min(draft.len());
+            while pos > 0 && !draft.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            pos
+        };
+        let a = clamp(cursor);
+        let b = clamp(anchor);
+        let start = a.min(b);
+        let end = a.max(b);
+        let mut next = String::with_capacity(draft.len() + text.len());
+        next.push_str(&draft[..start]);
+        next.push_str(&text);
+        next.push_str(&draft[end..]);
+        let caret = (start + text.len()) as i32;
+        window.set_draft_text(next.into());
+        window.set_open_chat_composer_caret_request(caret);
+    });
+
+    let weak = window.as_weak();
+    window.on_composer_check_clipboard(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let available = arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .map(|text| !text.is_empty())
+            .unwrap_or(false);
+        window.set_open_chat_clipboard_has_text(available);
+    });
+
+    let weak = window.as_weak();
     window.on_pinned_clicked({
         let app = rt_app.clone();
         move || {
@@ -1012,17 +1264,12 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
     let weak = window.as_weak();
     window.on_message_reply(move |message_id: slint::SharedString| {
         let Some(window) = weak.upgrade() else { return };
-        let text = window
+        let preview = window
             .get_open_chat_messages()
             .iter()
             .find(|m| m.message_id == message_id)
-            .map(|m| m.text.to_string())
-            .unwrap_or_default();
-        let preview: String = if text.is_empty() {
-            "[media]".to_string()
-        } else {
-            text.chars().take(80).collect()
-        };
+            .map(|m| message_item_preview(&m))
+            .unwrap_or_else(|| "Message".to_string());
         window.set_editing_message_id("".into());
         window.set_reply_to_id(message_id);
         window.set_reply_preview(preview.into());
@@ -1434,6 +1681,39 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
     });
 
     let weak = window.as_weak();
+    window.on_unlimited_cache_changed({
+        let app = rt_app.clone();
+        move |enabled: bool| {
+            if let Some(window) = weak.upgrade() {
+                window.set_unlimited_cache(enabled);
+            }
+            fire(&app, UiCommand::SetUnlimitedCache(enabled));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_cache_limit_changed({
+        let app = rt_app.clone();
+        move |mb: i32| {
+            if let Some(window) = weak.upgrade() {
+                window.set_cache_limit_mb(mb);
+            }
+            fire(&app, UiCommand::SetCacheLimitMb(mb));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_page_size_changed({
+        let app = rt_app.clone();
+        move |size: i32| {
+            if let Some(window) = weak.upgrade() {
+                window.set_message_page_size(size);
+            }
+            fire(&app, UiCommand::SetMessagePageSize(size));
+        }
+    });
+
+    let weak = window.as_weak();
     let hide_chats = chats.clone();
     window.on_hide_muted_chats_changed({
         let app = rt_app.clone();
@@ -1620,6 +1900,40 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
         let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
         if crate::platform::player::inline_active_message() == Some((chat_id, message_id_i64)) {
             crate::platform::player::inline_seek_fraction(fraction);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_inline_seek_begin(move |message_id: slint::SharedString| {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+        let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+        if crate::platform::player::inline_active_message() == Some((chat_id, message_id_i64)) {
+            crate::platform::player::inline_pause();
+        }
+    });
+    let weak = window.as_weak();
+    window.on_inline_seek_at(move |message_id: slint::SharedString, x: f32, y: f32, size: f32| {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+        let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+        if size <= 0.0 {
+            return;
+        }
+        if crate::platform::player::inline_active_message() == Some((chat_id, message_id_i64)) {
+            let center = size * 0.5;
+            let dx = x - center;
+            let dy = y - center;
+            let mut angle = dx.atan2(-dy);
+            if angle < 0.0 {
+                angle += std::f32::consts::TAU;
+            }
+            let fraction = (angle / std::f32::consts::TAU).clamp(0.0, 1.0);
+            crate::platform::player::inline_seek_fraction(fraction);
+        }
+    });
+    window.on_scroll_position(move |y: f32, height: f32, count: i32| {
+        if std::env::var_os("TG_TRACE_SCROLL").is_some() {
+            log::warn!("scroll_trace y={y:.1} height={height:.1} count={count}");
         }
     });
     window.on_inline_stop(move || {
@@ -1859,10 +2173,16 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             archive_keep_forever,
             notification_sound,
             auto_download_media,
+            unlimited_cache,
+            cache_limit_mb,
+            message_page_size,
         } => {
             window.set_notifications_enabled(notifications_enabled);
             window.set_notification_sound(notification_sound);
             window.set_auto_download_media(auto_download_media);
+            window.set_unlimited_cache(unlimited_cache);
+            window.set_cache_limit_mb(cache_limit_mb);
+            window.set_message_page_size(message_page_size);
             platform::notifications::set_sound_enabled(notification_sound);
             window.set_hide_muted_chats(hide_muted_chats);
             window.set_archive_keep_forever(archive_keep_forever);
@@ -2120,7 +2440,6 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 .map(|m| to_message_item(m, &chat_title, read_outbox, is_channel, auto_download, true))
                 .collect();
             annotate_dates(&mut items);
-            layout_message_rows(&mut items);
             let index = items
                 .iter()
                 .position(|m| m.message_id == target_id.to_string().as_str());
@@ -2179,7 +2498,6 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     // reaction line changes the bubble's height.
                     vec_model.remove(idx);
                     vec_model.insert(idx, item);
-                    relayout_message_model(vec_model);
                 }
             }
         }
@@ -2293,7 +2611,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                         chat_title: e.chat_title.clone().into(),
                         sender_name: e.sender_name.clone().into(),
                         text: e.text.clone().into(),
-                        time_label: platform::timefmt::chat_time(e.date).into(),
+                        time_label: platform::timefmt::message_time(e.date).into(),
                         has_photo,
                         photo,
                         media_path: e.media_path.clone().unwrap_or_default().into(),
@@ -2383,6 +2701,22 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             }
 
             if window.get_open_chat_id().parse::<i64>() == Ok(chat.id) {
+                // Shared chats are opened from the profile before they exist in the lazy
+                // chat list; the fetched summary must also fill the open-chat header.
+                if !chat.title.is_empty() {
+                    window.set_open_chat_title(chat.title.clone().into());
+                    let initial = chat
+                        .title
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>())
+                        .unwrap_or_default();
+                    window.set_open_chat_initial(initial.into());
+                }
+                window.set_open_chat_has_avatar(chat.avatar.is_some());
+                window.set_open_chat_avatar(
+                    chat.avatar.as_ref().map(to_slint_image).unwrap_or_default(),
+                );
                 window.set_open_chat_read_outbox(chat.last_read_outbox_message_id.to_string().into());
                 window.set_open_chat_can_send(chat.can_send);
                 window.set_open_chat_can_send_media(chat.can_send_media);
@@ -2436,53 +2770,20 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             let old_first = model
                 .row_data(0)
                 .and_then(|m| m.message_id.parse::<i64>().ok());
-            let old_total = model
-                .row_data(old_count.saturating_sub(1))
-                .map(|m| m.row_y + m.row_height)
-                .unwrap_or(0);
+            let new_first = new_items
+                .first()
+                .and_then(|m| m.message_id.parse::<i64>().ok());
 
             if is_initial_page {
-                layout_message_rows(&mut new_items);
-                let new_first = new_items
-                    .first()
-                    .and_then(|m| m.message_id.parse::<i64>().ok());
-                let new_total = new_items
-                    .last()
-                    .map(|m| m.row_y + m.row_height)
-                    .unwrap_or(0);
-                let prepended = old_count > 0
-                    && new_items.len() > old_count
-                    && matches!((old_first, new_first), (Some(old), Some(new)) if new < old);
                 let photo = new_items
                     .iter()
                     .find(|m| m.has_photo && m.photo_file_id != 0)
                     .map(|m| (m.message_id.clone(), m.photo_file_id));
                 window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(new_items))));
-                if old_count == 0 {
-                    // First fill of a freshly opened chat: rows are still using estimated
-                    // heights. Let Slint measure them under the loading overlay, then apply the
-                    // final offsets and jump to the bottom in one go, so the user never sees
-                    // the list twitch while it settles.
-                    MEASURED_ROWS.with(|m| m.borrow_mut().clear());
-                    let weak = window.as_weak();
-                    slint::Timer::single_shot(std::time::Duration::from_millis(0), move || {
-                        if let Some(window) = weak.upgrade() {
-                            finalize_initial_chat(&window, 0);
-                        }
-                    });
-                } else if prepended {
-                    // Do not shift by the *estimated* added height: wait until all rows above
-                    // the previously-first message have real measured heights, then adjust by
-                    // their exact total height.
-                    if let Some(anchor) = old_first {
-                        PENDING_PREPEND_ANCHOR.with(|p| *p.borrow_mut() = Some(anchor));
-                    }
-                    window.set_messages_loading(false);
-                } else {
-                    let token = window.get_open_chat_scroll_token() + 1;
-                    window.set_open_chat_scroll_token(token);
-                    window.set_messages_loading(false);
-                }
+                window.set_messages_loading(false);
+                window.set_chat_follow_bottom(true);
+                let token = window.get_open_chat_scroll_token() + 1;
+                window.set_open_chat_scroll_token(token);
                 if std::env::var("TG_OPEN_FIRST_PHOTO").is_ok() {
                     if let Some((message_id, file_id)) = photo {
                         window.invoke_image_clicked(message_id, file_id);
@@ -2491,20 +2792,70 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 if std::env::var("TG_OPEN_PROFILE").is_ok() {
                     window.invoke_profile_clicked();
                 }
-
             } else if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
-                let added_height: i32 = new_items.iter().map(|item| item.row_height).sum();
+                let prepended = old_count > 0
+                    && matches!((old_first, new_first), (Some(old), Some(new)) if new < old);
                 for (i, item) in new_items.into_iter().enumerate() {
                     vec_model.insert(i, item);
                 }
-                relayout_message_model(vec_model);
-                if window.get_chat_follow_bottom() {
+                if prepended {
+                    // Let Slint keep the previous first message visible; no Rust row math.
+                    if let Some(anchor) = old_first {
+                        let anchor = anchor.to_string();
+                        if let Some(index) = (0..vec_model.row_count()).find(|&i| {
+                            vec_model
+                                .row_data(i)
+                                .map(|row| row.message_id.as_str() == anchor.as_str())
+                                .unwrap_or(false)
+                        }) {
+                            window.set_open_chat_jump_index(index as i32);
+                        }
+                    }
+                } else if window.get_chat_follow_bottom() {
                     let token = window.get_open_chat_scroll_token() + 1;
                     window.set_open_chat_scroll_token(token);
-                } else {
-                    window.set_open_chat_preserve_scroll(added_height);
                 }
             }
+        }
+        CoreEvent::ArchivedMessages { chat_id, messages } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window
+                .get_open_chat_read_outbox()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let is_channel = window.get_open_chat_is_channel();
+            let model = window.get_open_chat_messages();
+            let mut items: Vec<MessageItem> = (0..model.row_count())
+                .filter_map(|i| model.row_data(i))
+                .collect();
+            let existing: std::collections::HashSet<String> =
+                items.iter().map(|item| item.message_id.to_string()).collect();
+            let mut added = false;
+            for message in messages {
+                let id = message.id.to_string();
+                if existing.contains(&id) {
+                    continue;
+                }
+                items.push(to_message_item(
+                    &message,
+                    &chat_title,
+                    read_outbox,
+                    is_channel,
+                    window.get_auto_download_media(),
+                    true,
+                ));
+                added = true;
+            }
+            if !added {
+                return;
+            }
+            items.sort_by_key(|item| item.message_id.parse::<i64>().unwrap_or(0));
+            annotate_dates(&mut items);
+            window.invoke_capture_scroll_anchor();
+            window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
         }
         CoreEvent::MessagesAppended { chat_id, messages } => {
             if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
@@ -2531,11 +2882,13 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     })
                     .collect();
                 annotate_dates(&mut items);
+                if !window.get_chat_follow_bottom() {
+                    window.invoke_capture_scroll_anchor();
+                }
                 let start = vec_model.row_count();
                 for (i, item) in items.into_iter().enumerate() {
                     vec_model.insert(start + i, item);
                 }
-                relayout_message_model(vec_model);
                 if window.get_chat_follow_bottom() {
                     let token = window.get_open_chat_scroll_token() + 1;
                     window.set_open_chat_scroll_token(token);
@@ -2562,17 +2915,11 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                             preserve_reply_fields(&mut item, &existing);
                         }
                         vec_model.set_row_data(idx, item);
-                        relayout_message_model(vec_model);
                     } else {
                         let last_row = vec_model.row_data(vec_model.row_count().saturating_sub(1));
-                        let previous = last_row
-                            .as_ref()
-                            .map(|last| last.row_y + last.row_height)
-                            .unwrap_or(0);
                         if last_row.map(|last| last.date_key == item.date_key).unwrap_or(false) {
                             item.date_label = slint::SharedString::default();
                         }
-                        item.row_y = previous;
                         item.reveal = false;
                         vec_model.push(item);
                         reannotate_model_dates(vec_model);
@@ -2584,9 +2931,6 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     // user is already near the bottom, so reading history isn't interrupted.
                     if message.is_outgoing {
                         window.set_chat_follow_bottom(true);
-                        // Exact, event-driven follow-up: apply_measured_heights() scrolls
-                        // again once Slint reports the real height of the new last row.
-                        FORCE_BOTTOM_AFTER_MEASURE.set(true);
                     }
                     let token = window.get_open_chat_scroll_token() + 1;
                     window.set_open_chat_scroll_token(token);
@@ -2630,12 +2974,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                         preserve_loaded_photo(&mut item, &existing);
                     }
                     vec_model.set_row_data(idx, item);
-                    relayout_message_model(vec_model);
                 } else if !failed {
-                    item.row_y = vec_model
-                        .row_data(vec_model.row_count().saturating_sub(1))
-                        .map(|last| last.row_y + last.row_height)
-                        .unwrap_or(0);
                     item.reveal = false;
                     vec_model.push(item);
                     reveal_message_later(&window, chat_id, message.id);
@@ -2661,9 +3000,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     if let Some(mut item) = vec_model.row_data(idx) {
                         if !item.is_outgoing && item.sender_name.as_str() != name {
                             item.sender_name = name.into();
-                            item.row_height = message_item_height(&item);
                             vec_model.set_row_data(idx, item);
-                            relayout_message_model(vec_model);
                         }
                     }
                 }
@@ -2699,13 +3036,10 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                         continue;
                     }
                     item.sender_name = name.as_str().into();
-                    item.row_height = message_item_height(&item);
                     vec_model.set_row_data(idx, item);
                     changed = true;
                 }
-                if changed {
-                    relayout_message_model(vec_model);
-                }
+                let _ = changed;
             }
         }
         CoreEvent::MessageEdited { chat_id, message_id, text } => {
@@ -2717,9 +3051,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 if let Some(idx) = find_message_row(vec_model, message_id) {
                     if let Some(mut item) = vec_model.row_data(idx) {
                         item.text = text.into();
-                        item.row_height = message_item_height(&item);
                         vec_model.set_row_data(idx, item);
-                        relayout_message_model(vec_model);
                     }
                 }
             }
@@ -2749,9 +3081,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     // vanish. The archive screen keeps the full deleted entry as well.
                     if let Some(mut item) = vec_model.row_data(idx) {
                         item.is_deleted = true;
-                        item.row_height = message_item_height(&item);
                         vec_model.set_row_data(idx, item);
-                        relayout_message_model(vec_model);
                     }
                 }
             }
@@ -2952,11 +3282,28 @@ fn navigate_pin(window: &AppWindow, app: &Arc<App>, direction: i32) {
 /// Keep a date separator only on the first message of each day.
 fn annotate_dates(items: &mut [MessageItem]) {
     let mut last_key = String::new();
+    let mut previous: Option<(String, bool, i32, bool)> = None;
     for item in items.iter_mut() {
         item.show_date = item.date_key.as_str() != last_key && !item.date_key.is_empty();
         if !item.date_key.is_empty() {
             last_key = item.date_key.to_string();
         }
+        let grouped = previous.as_ref().is_some_and(|(sender, outgoing, date, service)| {
+            !item.show_date
+                && !item.is_service
+                && !*service
+                && *outgoing == item.is_outgoing
+                && sender == item.sender_name.as_str()
+                && (item.date_unix - *date).abs() <= 300
+        });
+        item.grouped = grouped;
+        item.show_sender = !grouped;
+        previous = Some((
+            item.sender_name.to_string(),
+            item.is_outgoing,
+            item.date_unix,
+            item.is_service,
+        ));
     }
 }
 
@@ -2980,179 +3327,6 @@ fn reannotate_model_dates(vec_model: &VecModel<MessageItem>) {
         if item.show_date != show {
             item.show_date = show;
             vec_model.set_row_data(i, item);
-        }
-    }
-}
-
-/// The message list is a non-recycling ScrollView now, so rows are laid out from these
-/// precomputed offsets. This also gives us a reliable total height for scrolling/jumping.
-fn layout_message_rows(items: &mut [MessageItem]) {
-    let mut y = 0;
-    for item in items {
-        item.row_y = y;
-        y += item.row_height;
-    }
-}
-
-fn message_item_height(item: &MessageItem) -> i32 {
-    if item.is_service {
-        return 48;
-    }
-    if item.is_video_note {
-        // 232px circle + 4px top/bottom row padding.
-        return 240;
-    }
-    if item.is_voice || item.is_audio {
-        return 104;
-    }
-    if item.is_document {
-        return 80;
-    }
-    estimated_message_height(
-        &item.text,
-        if item.has_photo {
-            (280.0 * item.photo_aspect).clamp(80.0, 420.0) as i32
-        } else {
-            0
-        },
-        !item.sender_name.is_empty(),
-        !item.reply_preview.is_empty(),
-        !item.reactions_label.is_empty(),
-        item.is_deleted,
-    )
-}
-
-thread_local! {
-    static PENDING_ROW_HEIGHTS: std::cell::RefCell<HashMap<String, i32>> =
-        std::cell::RefCell::new(HashMap::new());
-    static ROW_MEASURE_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static MEASURED_ROWS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-    static FORCE_BOTTOM_AFTER_MEASURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PENDING_PREPEND_ANCHOR: std::cell::RefCell<Option<i64>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Rows are laid out by Rust (for infinite scrolling), but their real height is measured by
-/// Slint. Batch the reported heights and apply them once per frame: measuring 300 rows on chat
-/// open would otherwise trigger 300 full relayouts.
-fn wire_row_measurement(window: &AppWindow) {
-    let weak = window.as_weak();
-    window.on_row_measured(move |message_id, height| {
-        if std::env::var_os("TG_TRACE_ROWS").is_some() {
-            log::warn!("row_measured id={} height={}", message_id, height);
-        }
-        MEASURED_ROWS.with(|m| {
-            m.borrow_mut().insert(message_id.to_string());
-        });
-        PENDING_ROW_HEIGHTS.with(|p| {
-            p.borrow_mut()
-                .insert(message_id.to_string(), height.round() as i32);
-        });
-        if ROW_MEASURE_SCHEDULED.with(|s| s.replace(true)) {
-            return;
-        }
-        let weak = weak.clone();
-        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
-            ROW_MEASURE_SCHEDULED.with(|s| s.set(false));
-            if let Some(window) = weak.upgrade() {
-                apply_measured_heights(&window);
-            }
-        });
-    });
-}
-
-/// Wait until every row of the freshly opened chat has been measured, then apply the final
-/// offsets, scroll to the bottom and only then hide the loading overlay. This keeps the first
-/// visible frame stable instead of letting rows jump as measurements arrive.
-fn finalize_initial_chat(window: &AppWindow, attempt: u32) {
-    let total = window.get_open_chat_messages().row_count();
-    let measured = MEASURED_ROWS.with(|m| m.borrow().len());
-    if total > 0 && measured < total && attempt < 40 {
-        let weak = window.as_weak();
-        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
-            if let Some(window) = weak.upgrade() {
-                finalize_initial_chat(&window, attempt + 1);
-            }
-        });
-        return;
-    }
-    apply_measured_heights(window);
-    let token = window.get_open_chat_scroll_token() + 1;
-    window.set_open_chat_scroll_token(token);
-    window.set_messages_loading(false);
-    // The composer used to require an extra click (and the TextInput had no hit area);
-    // focusing it as soon as the chat is ready makes typing work immediately.
-}
-
-fn apply_measured_heights(window: &AppWindow) {
-    let pending = PENDING_ROW_HEIGHTS.with(|p| std::mem::take(&mut *p.borrow_mut()));
-    if pending.is_empty() {
-        return;
-    }
-    let model = window.get_open_chat_messages();
-    let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() else { return };
-    let mut changed = false;
-    for i in 0..vec_model.row_count() {
-        let Some(mut item) = vec_model.row_data(i) else { continue };
-        let Some(height) = pending.get(item.message_id.as_str()).copied() else { continue };
-        if (item.row_height - height).abs() > 1 {
-            item.row_height = height.max(1);
-            vec_model.set_row_data(i, item);
-            changed = true;
-        }
-    }
-    if changed {
-        relayout_message_model(vec_model);
-    }
-    let anchor = PENDING_PREPEND_ANCHOR.with(|p| *p.borrow());
-    if let Some(anchor_id) = anchor {
-        if let Some(idx) = find_message_row(vec_model, anchor_id) {
-            let all_above_measured = (0..idx).all(|i| {
-                vec_model
-                    .row_data(i)
-                    .map(|row| {
-                        MEASURED_ROWS.with(|m| m.borrow().contains(row.message_id.as_str()))
-                    })
-                    .unwrap_or(true)
-            });
-            if all_above_measured {
-                if let Some(row) = vec_model.row_data(idx) {
-                    window.set_open_chat_preserve_scroll(row.row_y);
-                }
-                PENDING_PREPEND_ANCHOR.with(|p| *p.borrow_mut() = None);
-            }
-        } else {
-            PENDING_PREPEND_ANCHOR.with(|p| *p.borrow_mut() = None);
-        }
-    }
-    let last_measured = vec_model
-        .row_data(vec_model.row_count().saturating_sub(1))
-        .map(|last| {
-            let id = last.message_id.to_string();
-            MEASURED_ROWS.with(|m| m.borrow().contains(&id))
-        })
-        .unwrap_or(true);
-    let forced = FORCE_BOTTOM_AFTER_MEASURE.get() && last_measured;
-    if forced {
-        FORCE_BOTTOM_AFTER_MEASURE.set(false);
-    }
-    if changed && window.get_chat_follow_bottom() || forced {
-        let token = window.get_open_chat_scroll_token() + 1;
-        window.set_open_chat_scroll_token(token);
-    }
-}
-
-fn relayout_message_model(vec_model: &VecModel<MessageItem>) {
-    let mut y = 0;
-    for i in 0..vec_model.row_count() {
-        if let Some(mut item) = vec_model.row_data(i) {
-            let height = item.row_height;
-            if item.row_y != y {
-                item.row_y = y;
-                vec_model.set_row_data(i, item);
-            }
-            y += height;
         }
     }
 }
@@ -3215,7 +3389,6 @@ fn preserve_reply_fields(item: &mut MessageItem, existing: &MessageItem) {
         item.reply_preview = existing.reply_preview.clone();
         item.reply_sender = existing.reply_sender.clone();
         item.reply_to_message_id = existing.reply_to_message_id.clone();
-        item.row_height = message_item_height(item);
     }
 }
 
@@ -3372,6 +3545,8 @@ fn to_chat_row(chat: &telegram::ChatSummary) -> ChatRow {
             .unwrap_or_default(),
         time_label: platform::timefmt::chat_time(chat.last_message_date),
         last_message_date: chat.last_message_date,
+        last_message_id: chat.last_message_id,
+        last_message_outgoing: chat.last_message_outgoing,
         is_muted: chat.is_muted,
         is_pinned: chat.is_pinned,
         last_read_outbox: chat.last_read_outbox_message_id,
@@ -3443,6 +3618,9 @@ fn row_to_item(row: &ChatRow) -> ChatItem {
         unread_count: row.unread_count,
         initial: row.initial.clone().into(),
         time_label: row.time_label.clone().into(),
+        last_message_outgoing: row.last_message_outgoing,
+        last_message_read: row.last_message_id != 0
+            && row.last_message_id <= row.last_read_outbox,
         is_muted: row.is_muted,
         is_pinned: row.is_pinned,
         last_read_outbox: row.last_read_outbox.to_string().into(),
@@ -3452,6 +3630,83 @@ fn row_to_item(row: &ChatRow) -> ChatItem {
         has_avatar: avatar.is_some(),
         avatar_loading: row.avatar_file_id.is_some() && cached_sharp.is_none(),
         avatar: avatar.unwrap_or_default(),
+    }
+}
+
+/// Mark text-only 1-3 emoji messages for the large, bubble-free renderer.
+fn apply_big_emoji(item: &mut MessageItem) {
+    item.is_big_emoji = false;
+    item.big_emoji_size = 0;
+    item.big_emoji_width = 0;
+    item.big_emoji_count = 0;
+    item.big_emoji_0 = slint::Image::default();
+    item.big_emoji_1 = slint::Image::default();
+    item.big_emoji_2 = slint::Image::default();
+    if item.is_service
+        || item.is_deleted
+        || item.has_photo
+        || item.is_voice
+        || item.is_video_note
+        || item.is_audio
+        || item.is_document
+        || !item.media_kind.is_empty()
+    {
+        return;
+    }
+    let Some(clusters) = crate::telegram::messages::emoji_only_clusters(item.text.as_str()) else {
+        return;
+    };
+    let size: i32 = match clusters.len() {
+        1 => 72,
+        2 => 52,
+        _ => 40,
+    };
+    let mut images = [slint::Image::default(), slint::Image::default(), slint::Image::default()];
+    for (slot, cluster) in images.iter_mut().zip(clusters.iter()) {
+        let key = crate::emoji::key_for_text(cluster);
+        let Some(image) = crate::emoji::image_for_key(&key, size as u32) else {
+            // Keep the text fallback rather than rendering a half-emoji row.
+            return;
+        };
+        *slot = image;
+    }
+    item.is_big_emoji = true;
+    item.big_emoji_size = size;
+    item.big_emoji_count = clusters.len() as i32;
+    item.big_emoji_width = clusters.len() as i32 * size + (clusters.len() as i32 - 1) * 2 + 8;
+    item.big_emoji_0 = images[0].clone();
+    item.big_emoji_1 = images[1].clone();
+    item.big_emoji_2 = images[2].clone();
+}
+
+/// Reply preview for a row already loaded in the UI, including media that has no caption.
+fn message_item_preview(item: &MessageItem) -> String {
+    if item.is_voice {
+        return "Voice message".to_string();
+    }
+    if item.is_video_note {
+        return "Video message".to_string();
+    }
+    if item.media_kind == "sticker" {
+        return "Sticker".to_string();
+    }
+    let text = item.text.trim();
+    if !text.is_empty() {
+        return text.chars().take(80).collect();
+    }
+    match item.media_kind.as_str() {
+        "photo" => "Photo".to_string(),
+        "video" => "Video".to_string(),
+        "animation" => "GIF".to_string(),
+        "audio" => "Audio".to_string(),
+        "document" => {
+            if item.file_name.is_empty() {
+                "Document".to_string()
+            } else {
+                item.file_name.to_string()
+            }
+        }
+        _ => "Message".to_string(),
     }
 }
 
@@ -3478,7 +3733,6 @@ fn to_message_item(
     } else {
         message.sender_name.clone()
     };
-    let has_sender = !sender_name.is_empty();
     let cached = if load_media {
         cached_message_photo(message.chat_id, message.id)
     } else {
@@ -3517,13 +3771,23 @@ fn to_message_item(
         String::new()
     };
 
-    MessageItem {
+    let mut item = MessageItem {
         message_id: message.id.to_string().into(),
         sender_name: sender_name.into(),
         text: message.text.clone().into(),
         text_columns: text_max_columns(&message.text),
+        is_big_emoji: false,
+        big_emoji_size: 0,
+        big_emoji_width: 0,
+        big_emoji_count: 0,
+        big_emoji_0: slint::Image::default(),
+        big_emoji_1: slint::Image::default(),
+        big_emoji_2: slint::Image::default(),
         is_outgoing: outgoing,
         time_label: platform::timefmt::message_time(message.date_unix).into(),
+        date_unix: message.date_unix as i32,
+        show_sender: true,
+        grouped: false,
         is_read: outgoing && message.id <= read_outbox,
         sending: if outgoing {
             message.sending_state.clone().into()
@@ -3573,7 +3837,11 @@ fn to_message_item(
         is_video_note: message.is_video_note,
         is_audio: message.is_audio,
         is_document: message.is_document,
-        media_duration_label: platform::timefmt::duration_label(message.duration_secs).into(),
+        media_duration_label: if message.is_voice {
+            platform::timefmt::voice_duration_label(message.duration_secs).into()
+        } else {
+            platform::timefmt::duration_label(message.duration_secs).into()
+        },
         waveform: waveform_model(message.waveform.clone()),
         inline_active: false,
         inline_playing: false,
@@ -3594,62 +3862,19 @@ fn to_message_item(
             && !has_cached_thumb
             && auto_download
             && hydrated.thumb_file_id.is_some(),
-        row_height: message_row_height(&hydrated, has_sender),
-        row_y: 0,
         reveal: true,
-    }
+    };
+    apply_big_emoji(&mut item);
+    item
 }
 
-/// Widest physical line of a message in rough screen columns; used to size the bubble so the
-/// text area matches the height estimate.
+/// Widest physical line of a message in rough screen columns; used only to choose the
+/// bubble's preferred width. Row heights are owned entirely by Slint.
 fn text_max_columns(text: &str) -> i32 {
     text.split('\n')
         .map(|line| line.chars().map(display_columns).sum::<i32>())
         .max()
         .unwrap_or(0)
-}
-
-fn estimated_message_height(
-    text: &str,
-    photo_height: i32,
-    has_sender: bool,
-    has_reply: bool,
-    has_reactions: bool,
-    deleted: bool,
-) -> i32 {
-    let has_photo = photo_height > 0;
-    // Deliberately generous: Slint wraps text at a slightly different width than a simple
-    // character count predicts, especially for Cyrillic, emoji and long URLs. Extra padding
-    // is much better than a cut-off last line or a bubble overlapping the next one.
-    // Bubble width is now capped at 520px (minus 24px padding ≈ 496px of text, ~68-70
-    // characters at this font). The old 48 was far too conservative and made long messages
-    // reserve hundreds of pixels of empty space in a wide window.
-    let columns_per_line = if has_photo { 36 } else { 68 };
-    let mut lines = 0i32;
-    for line in text.split('\n') {
-        let width: i32 = line.chars().map(display_columns).sum();
-        lines += ((width + columns_per_line - 1) / columns_per_line).max(1);
-    }
-    if text.is_empty() {
-        lines = 0;
-    }
-    let mut height = 36 + lines * 19;
-    if has_sender {
-        height += 16;
-    }
-    if has_reply {
-        height += 40;
-    }
-    if has_photo {
-        height += photo_height + 14;
-    }
-    if has_reactions {
-        height += 28;
-    }
-    if deleted {
-        height += 20;
-    }
-    height.clamp(52, 1600) + 18
 }
 
 /// Rough on-screen column width of a character: emoji and CJK glyphs are about twice as wide
@@ -3670,43 +3895,6 @@ fn display_columns(c: char) -> i32 {
     } else {
         1
     }
-}
-
-/// Height the in-bubble photo will occupy for a 280px-wide content area; mirrors the Slint
-/// side (`height: width * photo_height / photo_width`, capped at 420px).
-fn photo_box_height(photo: Option<&crate::cache::images::DecodedImage>) -> i32 {
-    match photo {
-        Some(img) if img.width > 0 => {
-            let aspect = img.height as f32 / img.width as f32;
-            (280.0 * aspect).clamp(80.0, 420.0) as i32
-        }
-        Some(_) => 170,
-        None => 0,
-    }
-}
-
-fn message_row_height(message: &telegram::Message, has_sender: bool) -> i32 {
-    if message.is_service {
-        return 48 + if message.reply_preview.is_empty() { 0 } else { 40 };
-    }
-    if message.is_video_note {
-        // Video notes render as a bare 232px circle with no bubble or sender/time band.
-        return 240;
-    }
-    if message.is_voice || message.is_audio {
-        return 104 + if message.reply_preview.is_empty() { 0 } else { 40 };
-    }
-    if message.is_document {
-        return 80 + if message.reply_preview.is_empty() { 0 } else { 40 };
-    }
-    estimated_message_height(
-        &message.text,
-        photo_box_height(message.photo.as_ref()),
-        has_sender,
-        !message.reply_preview.is_empty(),
-        !message.reactions_label.is_empty(),
-        message.is_deleted,
-    )
 }
 
 fn format_views(views: i64) -> String {

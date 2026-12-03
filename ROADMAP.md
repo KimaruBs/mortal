@@ -1,20 +1,20 @@
 # Mortal — roadmap / status
 
-Legend: `[x]` done · `[ ]` planned · **(in progress)** currently being worked on.
-Updated as work lands.
+Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 
 ## Core client
 
 - [x] TDLib login (code + 2FA), session persistence
-- [x] Chat list, message history, sending text
+- [x] Chat list, history, sending text, read receipts
 - [x] Photos, videos, files, voice, video notes
 - [x] In-chat search, pinned messages, forward paging
 - [x] Profiles with Info / Media / Files / Voice / Links / Chats tabs
 - [x] Shared-chat opening from profiles
-- [x] Deleted-message archive (per-chat, liveness check)
+- [x] Deleted-message archive (per-chat, liveness check, no false DELETED)
 - [x] Auto-cache with visible state, manual save dialog
-- [x] Native message list (no estimated heights / absolute row math)
+- [x] Native message layout (no estimates / absolute row math)
 - [x] Message actions (reply, forward, copy, edit, delete, reactions)
+- [x] Message grouping (same sender/direction within 5 min)
 - [ ] Folders
 - [ ] Deleted chats / kicked-banned chat tombstones
 - [ ] Scheduled messages
@@ -23,47 +23,40 @@ Updated as work lands.
 ## UI / UX
 
 - [x] Vector icons, Mortal icon (Linux + Windows resource)
-- [x] Dark theme, compact message layout, 4px gaps
-- [x] Large emoji messages outside bubbles
-- [x] Telegram-style static emoji (all 3900) + animated subset
-- [ ] Animated emoji wrapper everywhere (in progress)
-- [ ] Context menu on every message type + grouping (in progress)
-- [ ] Animated, polished context menus
-- [ ] Bubbleless photos/stickers with compact caption plate (in progress)
+- [x] Dark theme, 4px message gaps, 8px right margin
+- [x] Large emoji messages outside bubbles (72/52/40 px)
+- [x] Telegram-style static emoji (all 3900) + animated subset (64)
+- [x] Context menu on text/photo/sticker/voice/circle/document; fade animation
+- [x] Bubbleless photos/stickers; compact caption plate (~31 px for one line)
+- [x] Composer input: typing, caret, selection, Ctrl+C/V/X/A, right-click menu
+- [x] Explicit clipboard insertion (text at caret, replaces selection)
+- [x] Ctrl+V image → photo send; file attachment dialog
+- [ ] Full 599 animated emoji set (fetch script exists)
 - [ ] Bigger fonts / readable meta everywhere
 - [ ] More animations and interactions (profile links → message, etc.)
 - [ ] Full-chat quick jump slider
 - [ ] Virtualized message list (visible rows only)
-
-## Composer
-
-- [x] Multiline input, internal scrolling, autofocus
-- [x] Enter send / Shift+Enter newline
-- [ ] Reliable Ctrl+C/V/X/A and right-click Cut/Copy/Paste/Select All (in progress)
-- [x] Ctrl+V image → send as photo
-- [x] File attachment via dialog
-- [ ] Paste reliability on all desktops (in progress)
 
 ## Player
 
 - [x] In-window libmpv player (video/audio)
 - [x] Inline voice/video-note playback, waveform, progress
 - [x] Circular seek on paused video notes
-- [ ] Exact timeline at EOF, no reserve (in progress)
-- [ ] Animated emoji media wrapper (in progress)
+- [x] Exact timeline at EOF (position = duration, no reserve)
+- [~] Animated emoji media wrapper (working for bundled set)
 
 ## Settings / performance
 
 - [x] Auto-download toggle, cache pruning
-- [ ] Settings for cache/message-window limits + unlimited mode (in progress)
-- [ ] Invisible load/unload without scroll jumps (in progress)
+- [x] Settings: unlimited cache, cache cap, messages per page
+- [x] Loading older/newer preserves scroll anchor
+- [~] Unlimited cache fully honored after restart
 - [ ] RAM profiling and reduction
 - [ ] Bounded TDLib/libmpv memory
 
 ## Builds / release
 
-- [x] Linux build
-- [x] Windows cross-build
+- [x] Linux build, Windows cross-build
 - [x] GPL-3.0-only license
 - [x] No developer paths in binaries
 - [x] GitHub repo + release v0.9.19
@@ -72,8 +65,8 @@ Updated as work lands.
 
 ## Known issues
 
-- Composer paste/interaction still unreliable for the user.
-- Some animated emoji lack a proper wrapper.
-- Right-click menu missing on some message types.
-- Video timeline shows remaining time at EOF.
-- Not all Telegram wrappers/features are implemented yet.
+- True virtualization and the full-chat slider are not implemented yet; the
+  ScrollView still realizes all loaded rows.
+- Unlimited cache is not fully unlimited across a restart (startup pruning).
+- Complex inline ZWJ emoji sequences in mixed text are best-effort.
+- Grouping is implemented but still needs a real consecutive-message stress test.

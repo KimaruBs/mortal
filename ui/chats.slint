@@ -11,6 +11,8 @@ export struct ChatItem {
     unread_count: int,
     initial: string,
     time_label: string,
+    last_message_outgoing: bool,
+    last_message_read: bool,
     is_muted: bool,
     is_pinned: bool,
     last_read_outbox: string,
@@ -179,6 +181,13 @@ export component ChatListView inherits Rectangle {
                             text: item.time_label;
                             color: Theme.text-muted;
                             font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        if item.last_message_outgoing: Text {
+                            text: item.last_message_read ? "\u{2713}\u{2713}" : "\u{2713}";
+                            color: item.last_message_read ? Theme.accent : Theme.text-muted;
+                            font-size: 10px;
+                            font-weight: 700;
                             vertical-alignment: center;
                         }
                     }

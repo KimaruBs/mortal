@@ -8,6 +8,9 @@ export component SettingsView inherits Rectangle {
     in-out property <bool> auto_download_media: true;
     in-out property <bool> hide_muted_chats: false;
     in-out property <bool> archive_keep_forever: true;
+    in-out property <bool> unlimited_cache: false;
+    in-out property <int> cache_limit_mb: 512;
+    in-out property <int> message_page_size: 100;
     in-out property <int> theme_mode: 0;
     in property <string> version: "";
     in property <string> data_folder: "";
@@ -18,6 +21,9 @@ export component SettingsView inherits Rectangle {
     callback auto_download_media_changed(bool);
     callback hide_muted_chats_changed(bool);
     callback archive_keep_forever_changed(bool);
+    callback unlimited_cache_changed(bool);
+    callback cache_limit_changed(int);
+    callback message_page_size_changed(int);
     callback theme_changed(int);
     callback clear_cache();
     callback open_sessions();
@@ -121,9 +127,27 @@ export component SettingsView inherits Rectangle {
                     }
                     AppButton { text: "Open deleted messages"; clicked => { open_archive(); } }
                     Rectangle { height: 1px; background: Theme.divider; }
-                    Text { text: "Storage"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    Text { text: "Storage and limits"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    HorizontalLayout {
+                        Text { text: "Unlimited cache (ignore caps)"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch { checked <=> unlimited_cache; toggled => { unlimited_cache_changed(unlimited_cache); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Media cache cap"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        AppButton { text: "-64 MB"; compact: true; clicked => { if (cache_limit_mb > 64) { cache_limit_mb -= 64; cache_limit_changed(cache_limit_mb); } } }
+                        Text { text: cache_limit_mb + " MB"; color: Theme.text-muted; vertical-alignment: center; width: 70px; horizontal-alignment: center; }
+                        AppButton { text: "+64 MB"; compact: true; clicked => { if (cache_limit_mb < 4096) { cache_limit_mb += 64; cache_limit_changed(cache_limit_mb); } } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: "Messages per page"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        AppButton { text: "-20"; compact: true; clicked => { if (message_page_size > 20) { message_page_size -= 20; message_page_size_changed(message_page_size); } } }
+                        Text { text: message_page_size + ""; color: Theme.text-muted; vertical-alignment: center; width: 44px; horizontal-alignment: center; }
+                        AppButton { text: "+20"; compact: true; clicked => { if (message_page_size < 500) { message_page_size += 20; message_page_size_changed(message_page_size); } } }
+                    }
                     Text {
-                        text: "Avatars use up to 64 MB on disk, photo previews 128 MB and the chat list keeps 100 rows. RAM caches are bounded separately.";
+                        text: "Caps apply to avatar/thumbnail caches and TDLib media files. Unlimited mode keeps everything until you clear it. Larger pages use more RAM per open chat.";
                         color: Theme.text-muted;
                         font-size: 12px;
                         wrap: word-wrap;

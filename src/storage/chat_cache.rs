@@ -22,8 +22,8 @@ impl<'a> ChatCache<'a> {
             "INSERT OR REPLACE INTO chat_summary_cache
                 (chat_id, title, unread_count, preview, last_date, last_outgoing, is_muted,
                  is_pinned, last_read_outbox, can_send, can_send_media, peer_user_id,
-                 pinned_message_id, is_channel, avatar_png)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 pinned_message_id, is_channel, avatar_png, last_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )?;
         for chat in chats {
             let avatar = chat.avatar.as_ref().and_then(encode_png);
@@ -43,6 +43,7 @@ impl<'a> ChatCache<'a> {
                 chat.pinned_message_id,
                 chat.is_channel as i64,
                 avatar,
+                chat.last_message_id,
             ])?;
         }
         Ok(())
@@ -52,7 +53,7 @@ impl<'a> ChatCache<'a> {
         let mut stmt = self.db.conn().prepare(
             "SELECT chat_id, title, unread_count, preview, last_date, last_outgoing, is_muted,
                     is_pinned, last_read_outbox, can_send, can_send_media, peer_user_id,
-                    pinned_message_id, is_channel, avatar_png
+                    pinned_message_id, is_channel, avatar_png, last_message_id
              FROM chat_summary_cache
              ORDER BY is_pinned DESC, last_date DESC LIMIT ?1",
         )?;
@@ -64,6 +65,7 @@ impl<'a> ChatCache<'a> {
                 unread_count: row.get(2)?,
                 last_message_preview: row.get(3)?,
                 last_message_date: row.get(4)?,
+                last_message_id: row.get(15).unwrap_or(0),
                 last_message_outgoing: row.get::<_, i64>(5)? != 0,
                 is_muted: row.get::<_, i64>(6)? != 0,
                 is_pinned: row.get::<_, i64>(7)? != 0,

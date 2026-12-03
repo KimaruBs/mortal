@@ -18,6 +18,7 @@ use crate::core::state::AppState;
 use crate::platform::files;
 use crate::storage::{Archive, ChatCache, Database, Settings};
 use crate::telegram::{Auth, AuthStep, Chats, Messages, TdClient};
+use crate::telegram::messages::PAGE_SIZE;
 
 pub struct App {
     pub to_core: mpsc::Sender<UiCommand>,
@@ -155,6 +156,9 @@ impl App {
                 theme_mode,
                 notification_sound,
                 auto_download_media,
+                unlimited_cache,
+                cache_limit_mb,
+                message_page_size,
             ) = {
                 let db = db.lock().unwrap();
                 let settings = Settings::new(&db);
@@ -169,8 +173,22 @@ impl App {
                         .unwrap_or(0),
                     settings.get_bool("notification_sound", true),
                     settings.get_bool("auto_download_media", true),
+                    settings.get_bool("unlimited_cache", false),
+                    settings
+                        .get("cache_limit_mb")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(512),
+                    settings
+                        .get("message_page_size")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(PAGE_SIZE),
                 )
             };
+            messages_api.set_page_size(message_page_size);
             let state = Arc::new(Mutex::new(AppState::new()));
             {
                 let mut state = state.lock().await;
@@ -185,6 +203,9 @@ impl App {
                     archive_keep_forever,
                     notification_sound,
                     auto_download_media,
+                    unlimited_cache,
+                    cache_limit_mb,
+                    message_page_size,
                 })
                 .await;
 
@@ -319,7 +340,10 @@ impl App {
                 std::collections::HashMap::new();
             let mut last_newer_load: std::collections::HashMap<i64, std::time::Instant> =
                 std::collections::HashMap::new();
-            let mut last_opened: std::collections::HashMap<i64, std::time::Instant> =
+            // When TDLib says there is nothing newer, remember the newest loaded id so a user
+            // parked at the bottom doesn't hammer getChatHistory on every wheel event. A new
+            // message changes the id and automatically re-enables paging.
+            let mut newer_exhausted: std::collections::HashMap<i64, i64> =
                 std::collections::HashMap::new();
             let mut loading_more_chats = false;
             let mut chats_exhausted = false;
@@ -348,7 +372,16 @@ impl App {
                         }
                     }
                     UiCommand::OpenChat(chat_id) => {
-                        last_opened.insert(chat_id, std::time::Instant::now());
+                        // Shared chats (profile -> Chats) are often not in the lazy main chat
+                        // list. Resolve their summary first, otherwise the header stays blank
+                        // and the list has no row to merge later updates into.
+                        let known = state.lock().await.chat_list.iter().any(|c| c.id == chat_id);
+                        if !known {
+                            if let Some(summary) = chats_api.fetch_chat(chat_id).await {
+                                state.lock().await.update_chat_summary(summary.clone());
+                                let _ = event_tx.send(CoreEvent::ChatUpdated(summary)).await;
+                            }
+                        }
                         // Clear the chat-list badge immediately; TDLib's read-inbox update will
                         // confirm it a moment later.
                         let cleared = {
@@ -363,8 +396,7 @@ impl App {
                         }
                         messages_api.mark_open(chat_id).await;
                         match messages_api.load_latest(chat_id).await {
-                            Ok(mut page) => {
-                                merge_deleted_messages(&db, chat_id, &mut page);
+                            Ok(page) => {
                                 let ids: Vec<i64> = page.iter().map(|m| m.id).collect();
                                 messages_api.mark_read(chat_id, &ids).await;
                                 {
@@ -407,6 +439,13 @@ impl App {
                                     spawn_photo_downloads(messages_api.clone(), event_tx.clone(), chat_id, &page);
                                 }
                                 spawn_sender_resolution(messages_api.clone(), event_tx.clone(), chat_id, &page);
+                                spawn_archived_merge(
+                                    messages_api.clone(),
+                                    db.clone(),
+                                    event_tx.clone(),
+                                    chat_id,
+                                    page.iter().map(|m| m.id).collect(),
+                                );
 
                                 if page.len() < 10 {
                                     // TDLib can keep returning a tiny page for a moment after
@@ -416,12 +455,15 @@ impl App {
                                     let messages = messages_api.clone();
                                     let tx = event_tx.clone();
                                     let state = state.clone();
+                                    let db = db.clone();
                                     let initial_len = page.len();
                                     tokio::spawn(async move {
                                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                                         if let Ok(more) = messages.load_latest(chat_id).await {
                                             if more.len() > initial_len {
+                                                let more_ids = more.iter().map(|m| m.id).collect();
                                                 let photos = more.clone();
+                                                state.lock().await.open_chat(chat_id, more.clone());
                                                 let _ = tx
                                                     .send(CoreEvent::MessagesLoaded {
                                                         chat_id,
@@ -429,6 +471,13 @@ impl App {
                                                         is_initial_page: true,
                                                     })
                                                     .await;
+                                                spawn_archived_merge(
+                                                    messages.clone(),
+                                                    db.clone(),
+                                                    tx.clone(),
+                                                    chat_id,
+                                                    more_ids,
+                                                );
                                                 if state.lock().await.auto_download_media() {
                                                     spawn_photo_downloads(
                                                         messages.clone(),
@@ -453,14 +502,6 @@ impl App {
                     }
                     UiCommand::LoadOlderMessages(chat_id) => {
                         let now = std::time::Instant::now();
-                        // The initial page and the automatic scroll-to-bottom can make Slint
-                        // report a scroll while the view is still at the top. Only treat
-                        // scrolling as real after the chat has settled.
-                        if let Some(opened) = last_opened.get(&chat_id) {
-                            if now.duration_since(*opened) < std::time::Duration::from_millis(1200) {
-                                continue;
-                            }
-                        }
                         if let Some(last) = last_older_load.get(&chat_id) {
                             if now.duration_since(*last) < std::time::Duration::from_millis(800) {
                                 continue;
@@ -503,13 +544,10 @@ impl App {
                     }
                     UiCommand::LoadNewerMessages(chat_id) => {
                         let now = std::time::Instant::now();
-                        if let Some(opened) = last_opened.get(&chat_id) {
-                            if now.duration_since(*opened) < std::time::Duration::from_millis(1200) {
-                                continue;
-                            }
-                        }
                         if let Some(last) = last_newer_load.get(&chat_id) {
-                            if now.duration_since(*last) < std::time::Duration::from_millis(800) {
+                            // Only collapse duplicate scroll events; don't block deliberate
+                            // repeated paging at the bottom.
+                            if now.duration_since(*last) < std::time::Duration::from_millis(150) {
                                 continue;
                             }
                         }
@@ -517,17 +555,27 @@ impl App {
 
                         let (newest, loaded) = {
                             let state = state.lock().await;
-                            (state.newest_loaded_id(chat_id), state.open_message_count(chat_id))
+                            (
+                                state.newest_loaded_id(chat_id),
+                                state.open_message_count(chat_id),
+                            )
                         };
                         if loaded > 1000 {
                             continue;
                         }
                         if let Some(newest_id) = newest {
+                            if newer_exhausted.get(&chat_id) == Some(&newest_id) {
+                                continue;
+                            }
+                            log::debug!("load newer chat {chat_id}: newest={newest_id} loaded={loaded}");
                             match messages_api.load_newer(chat_id, newest_id).await {
                                 Ok(page) => {
+                                    log::debug!("load newer chat {chat_id}: got {} messages", page.len());
                                     if page.is_empty() {
+                                        newer_exhausted.insert(chat_id, newest_id);
                                         continue;
                                     }
+                                    newer_exhausted.remove(&chat_id);
                                     let ids: Vec<i64> = page.iter().map(|m| m.id).collect();
                                     messages_api.mark_read(chat_id, &ids).await;
                                     state.lock().await.append_newer(chat_id, page.clone());
@@ -738,7 +786,7 @@ impl App {
                     UiCommand::RequestArchive => {
                         let rows = {
                             let db = db.lock().unwrap();
-                            Archive::new(&db).deleted_messages(500).unwrap_or_default()
+                            Archive::new(&db).deleted_messages(2000).unwrap_or_default()
                         };
                         let _ = event_tx.send(CoreEvent::ArchiveLoaded(rows)).await;
                     }
@@ -765,6 +813,42 @@ impl App {
                             let _ = Settings::new(&db).set_bool("auto_download_media", enabled);
                         }
                         state.lock().await.set_auto_download_media(enabled);
+                    }
+                    UiCommand::SetUnlimitedCache(enabled) => {
+                        let cap = {
+                            let db = db.lock().unwrap();
+                            let settings = Settings::new(&db);
+                            let _ = settings.set_bool("unlimited_cache", enabled);
+                            settings
+                                .get("cache_limit_mb")
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .unwrap_or(512)
+                        };
+                        if !enabled {
+                            apply_cache_limit(cap);
+                        }
+                    }
+                    UiCommand::SetCacheLimitMb(mb) => {
+                        let mb = mb.clamp(64, 4096);
+                        let unlimited = {
+                            let db = db.lock().unwrap();
+                            let settings = Settings::new(&db);
+                            let _ = settings.set("cache_limit_mb", &mb.to_string());
+                            settings.get_bool("unlimited_cache", false)
+                        };
+                        if !unlimited {
+                            apply_cache_limit(mb);
+                        }
+                    }
+                    UiCommand::SetMessagePageSize(size) => {
+                        let size = size.clamp(20, 500);
+                        {
+                            let db = db.lock().unwrap();
+                            let _ = Settings::new(&db).set("message_page_size", &size.to_string());
+                        }
+                        messages_api.set_page_size(size);
                     }
                     UiCommand::DownloadMedia { chat_id: _chat_id, message_id: _message_id, file_id, file_name, dest } => {
                         let path = match dest {
@@ -1293,6 +1377,7 @@ async fn handle_update(
                         state.chat_list.iter_mut().find(|c| c.id == chat_id).map(|chat| {
                             chat.last_message_preview = preview;
                             chat.last_message_date = msg.date_unix;
+                            chat.last_message_id = msg.id;
                             chat.last_message_outgoing = msg.is_outgoing;
                             if visible {
                                 chat.unread_count = 0;
@@ -1487,8 +1572,13 @@ async fn handle_update(
             let updated = {
                 let mut state = state.lock().await;
                 state.chat_list.iter_mut().find(|c| c.id == chat_id).map(|chat| {
+                    let last_message_id = last
+                        .get("id")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(chat.last_message_id);
                     chat.last_message_preview = preview;
                     chat.last_message_date = date;
+                    chat.last_message_id = last_message_id;
                     chat.last_message_outgoing = outgoing;
                     chat.clone()
                 })
@@ -1745,22 +1835,82 @@ fn archive_one(db: &std::sync::Mutex<Database>, chat_title: &str, message: &crat
 /// Merge every message archived as deleted into the chat's first page. The archive rows carry
 /// their original dates, and the state layer sorts the combined list, so a deleted message
 /// appears exactly where it used to be instead of only inside the currently loaded window.
-fn merge_deleted_messages(
+async fn collect_deleted_messages(
+    messages: &Messages,
     db: &std::sync::Mutex<Database>,
     chat_id: i64,
-    page: &mut Vec<crate::telegram::Message>,
-) {
+    page_ids: &std::collections::HashSet<i64>,
+) -> Vec<crate::telegram::Message> {
     let deleted = {
         let db = db.lock().unwrap();
         Archive::new(&db)
-            .deleted_for_chat(chat_id, 1000)
+            .deleted_for_chat(chat_id, 5000)
             .unwrap_or_default()
     };
+    if deleted.is_empty() {
+        return Vec::new();
+    }
+
+    let mut to_check = Vec::new();
     for entry in deleted {
-        if page.iter().any(|message| message.id == entry.message_id) {
+        if page_ids.contains(&entry.message_id) {
+            // Already present live in this page: clean a stale false deletion row.
+            if let Ok(db) = db.lock() {
+                let _ = Archive::new(&db).clear_deleted(chat_id, entry.message_id);
+            }
             continue;
         }
-        page.push(crate::telegram::Message {
+        to_check.push(entry);
+    }
+    if to_check.is_empty() {
+        return Vec::new();
+    }
+
+    // Ask TDLib about the full loaded state, not just the current page. Messages that still
+    // exist live must never be resurrected with a DELETED label.
+    let mut live = std::collections::HashSet::new();
+    let mut missing = std::collections::HashSet::new();
+    for chunk in to_check.chunks(16) {
+        let mut set = tokio::task::JoinSet::new();
+        for entry in chunk {
+            let messages = messages.clone();
+            let message_id = entry.message_id;
+            set.spawn(async move {
+                (message_id, messages.live_message_date(chat_id, message_id).await)
+            });
+        }
+        while let Some(result) = set.join_next().await {
+            let Ok((message_id, state)) = result else { continue };
+            match state {
+                Ok(Some(_date)) => {
+                    live.insert(message_id);
+                }
+                Ok(None) => {
+                    missing.insert(message_id);
+                }
+                Err(error) => {
+                    // Don't show a possibly-live message as deleted on a transient lookup
+                    // failure. It will be retried next time the chat is opened.
+                    log::warn!(
+                        "archive liveness check failed for chat {chat_id} message {message_id}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut restored = Vec::new();
+    for entry in to_check {
+        if live.contains(&entry.message_id) {
+            if let Ok(db) = db.lock() {
+                let _ = Archive::new(&db).clear_deleted(chat_id, entry.message_id);
+            }
+            continue;
+        }
+        if !missing.contains(&entry.message_id) {
+            continue;
+        }
+        restored.push(crate::telegram::Message {
             id: entry.message_id,
             chat_id,
             sender_name: entry.sender_name,
@@ -1798,8 +1948,37 @@ fn merge_deleted_messages(
             sender_chat_id: None,
         });
     }
-    page.sort_by_key(|message| (message.date_unix, message.id));
-    page.dedup_by_key(|message| message.id);
+    restored.sort_by_key(|message| (message.date_unix, message.id));
+    restored.dedup_by_key(|message| message.id);
+    restored
+}
+
+fn spawn_archived_merge(
+    messages: Messages,
+    db: Arc<std::sync::Mutex<Database>>,
+    event_tx: mpsc::Sender<CoreEvent>,
+    chat_id: i64,
+    page_ids: std::collections::HashSet<i64>,
+) {
+    tokio::spawn(async move {
+        let archived = collect_deleted_messages(&messages, &db, chat_id, &page_ids).await;
+        if !archived.is_empty() {
+            let _ = event_tx
+                .send(CoreEvent::ArchivedMessages { chat_id, messages: archived })
+                .await;
+        }
+    });
+}
+
+/// Apply the persisted media-cache cap without restarting. Unlimited mode skips this.
+fn apply_cache_limit(cap_mb: i32) {
+    let cap = (cap_mb.clamp(64, 4096) as u64) * 1024 * 1024;
+    files::prune_cache_dir(&files::avatar_cache_dir(), cap);
+    files::prune_cache_dir(&files::thumb_cache_dir(), cap);
+    let td = files::tdlib_files_dir();
+    for bucket in ["videos", "photos", "documents", "animations", "music", "voice"] {
+        files::prune_cache_dir(&td.join(bucket), cap);
+    }
 }
 
 fn archive_page(
@@ -1811,6 +1990,11 @@ fn archive_page(
     let db = db.lock().unwrap();
     let archive = Archive::new(&db);
     for message in page {
+        // Restored archive rows carry is_deleted=true and are not live TDLib messages:
+        // recording them must not clear their deleted_at flag.
+        if message.is_deleted || message.is_service {
+            continue;
+        }
         let _ = archive.record_message(
             message.chat_id,
             chat_title,

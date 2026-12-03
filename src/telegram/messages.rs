@@ -84,6 +84,7 @@ pub enum MediaKind {
 #[derive(Clone)]
 pub struct Messages {
     client: TdClient,
+    page_size: Arc<std::sync::atomic::AtomicI32>,
     user_names: Arc<Mutex<HashMap<i64, String>>>,
     chat_names: Arc<Mutex<HashMap<i64, String>>>,
     /// Keyed by (chat_id, message_id), never by TDLib file id: a file id can be reused for
@@ -95,10 +96,18 @@ impl Messages {
     pub fn new(client: TdClient) -> Self {
         Self {
             client,
+            page_size: Arc::new(std::sync::atomic::AtomicI32::new(PAGE_SIZE)),
             user_names: Arc::new(Mutex::new(HashMap::new())),
             chat_names: Arc::new(Mutex::new(HashMap::new())),
             photo_thumbs: Arc::new(Mutex::new(ByteBoundedLru::new(48 * 1024 * 1024))),
         }
+    }
+
+    /// Change the history page size without rebuilding the client. Settings exposes this to
+    /// users who want fewer rows per request or a larger window.
+    pub fn set_page_size(&self, size: i32) {
+        self.page_size
+            .store(size.clamp(20, 500), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Download and decode a photo/video thumbnail (~320px) through TDLib. Cached by the
@@ -251,7 +260,34 @@ impl Messages {
         chat_id: i64,
         newest_loaded_message_id: i64,
     ) -> Result<Vec<Message>, String> {
-        self.load_page(chat_id, newest_loaded_message_id, -PAGE_SIZE).await
+        // TDLib can only page backwards. Start from the real latest page (from_message_id = 0,
+        // offset = 0), then walk older until we reach the newest already-loaded message. This
+        // fills the entire gap below a pin jump without relying on a possibly deleted
+        // chat.last_message.id.
+        let mut cursor = 0;
+        let mut collected: Vec<Message> = Vec::new();
+        for _ in 0..20 {
+            if cursor > 0 && cursor <= newest_loaded_message_id {
+                break;
+            }
+            let page = self.load_page(chat_id, cursor, 0).await?;
+            if page.is_empty() {
+                break;
+            }
+            let oldest = page.first().map(|m| m.id).unwrap_or(0);
+            for message in page {
+                if message.id > newest_loaded_message_id {
+                    collected.push(message);
+                }
+            }
+            if oldest <= newest_loaded_message_id || oldest == 0 || oldest == cursor {
+                break;
+            }
+            cursor = oldest;
+        }
+        collected.sort_by_key(|m| (m.date_unix, m.id));
+        collected.dedup_by_key(|m| m.id);
+        Ok(collected)
     }
 
     async fn load_page(
@@ -274,7 +310,9 @@ impl Messages {
                         "chat_id": chat_id,
                         "from_message_id": from_message_id,
                         "offset": offset,
-                        "limit": PAGE_SIZE,
+                        "limit": self
+                            .page_size
+                            .load(std::sync::atomic::Ordering::Relaxed),
                         "only_local": false,
                     }),
                     std::time::Duration::from_secs(15),
@@ -329,15 +367,7 @@ impl Messages {
         // Fill reply previews from messages already in this page.
         let by_id: HashMap<i64, (String, String)> = best
             .iter()
-            .map(|m| {
-                (
-                    m.id,
-                    (
-                        m.sender_name.clone(),
-                        if m.text.is_empty() { "[media]".to_string() } else { m.text.chars().take(80).collect() },
-                    ),
-                )
-            })
+            .map(|m| (m.id, (m.sender_name.clone(), message_preview_text(m))))
             .collect();
         for message in &mut best {
             if let Some(reply_id) = message.reply_to_message_id {
@@ -353,6 +383,14 @@ impl Messages {
         // TDLib returns newest-first; the UI list runs oldest at the top to newest at the
         // bottom (like every chat app).
         best.reverse();
+        if std::env::var_os("TG_TRACE_SCROLL").is_some() {
+            log::warn!(
+                "history_ids from={from_message_id} offset={offset} first={} last={} count={}",
+                best.first().map(|m| m.id).unwrap_or(0),
+                best.last().map(|m| m.id).unwrap_or(0),
+                best.len()
+            );
+        }
         // If sharp previews are already in our disk cache, put them into the page before the
         // first paint. Reopening a cached chat then shows real photos immediately instead of
         // flashing the 20px minithumbnail until the background task runs.
@@ -495,6 +533,28 @@ impl Messages {
         message.sender_name = self.sender_name_for(&raw).await;
         hydrate_cached_thumbnail(&mut message);
         Some(message)
+    }
+
+    /// Lightweight liveness check used before restoring an archived deletion. `Ok(None)` means
+    /// TDLib explicitly has no such message (so the archive row is genuine); `Err` means the
+    /// lookup itself failed and the caller should not resurrect a potentially live message.
+    pub async fn live_message_date(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<Option<i64>, super::client::TdError> {
+        let raw = self
+            .client
+            .call(
+                "getMessage",
+                json!({ "chat_id": chat_id, "message_id": message_id }),
+                std::time::Duration::from_secs(4),
+            )
+            .await?;
+        if raw.get("@type").and_then(Value::as_str) == Some("error") {
+            return Ok(None);
+        }
+        Ok(raw.get("date").and_then(Value::as_i64))
     }
 
     /// Forwards a single message into another chat. Returns the number of messages TDLib
@@ -1208,6 +1268,145 @@ impl Messages {
     }
 }
 
+/// Number of emoji when the whole message is 1-3 emoji (whitespace ignored).
+///
+/// This is intentionally a small, dependency-free scanner: it accepts ZWJ sequences, skin
+/// tones, variation selectors, flags and keycaps, and rejects mixed text so a sentence with an
+/// emoji never becomes "large emoji".
+pub fn emoji_only_clusters(text: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let is_regional = |c: char| matches!(c, '\u{1F1E6}'..='\u{1F1FF}');
+    let is_keycap_base = |c: char| c.is_ascii_digit() || c == '#' || c == '*';
+    let is_emoji_base = |c: char| {
+        matches!(
+            c as u32,
+            0x1F000..=0x1FAFF
+                | 0x1FC00..=0x1FFFD
+                | 0x2600..=0x27BF
+                | 0x231A..=0x231B
+                | 0x23E9..=0x23F3
+                | 0x23F8..=0x23FA
+                | 0x25AA..=0x25AB
+                | 0x25B6
+                | 0x25C0
+                | 0x25FB..=0x25FE
+                | 0x2934..=0x2935
+                | 0x2B05..=0x2B07
+                | 0x2B1B..=0x2B1C
+                | 0x2B50
+                | 0x2B55
+                | 0x3030
+                | 0x303D
+                | 0x3297
+                | 0x3299
+                | 0x00A9
+                | 0x00AE
+                | 0x203C
+                | 0x2049
+                | 0x2122
+                | 0x2139
+        )
+    };
+
+    let mut clusters: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let start = i;
+        let c = chars[i];
+        if is_regional(c) {
+            // Two regional indicators form one flag cluster.
+            i += 1;
+            if i < chars.len() && is_regional(chars[i]) {
+                i += 1;
+            }
+        } else if is_keycap_base(c) {
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '\u{FE0F}' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '\u{20E3}' {
+                i = j + 1;
+            } else {
+                return None;
+            }
+        } else if is_emoji_base(c) {
+            i += 1;
+            loop {
+                while i < chars.len()
+                    && matches!(
+                        chars[i],
+                        '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}'
+                    )
+                {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '\u{200D}' {
+                    i += 1;
+                    if i < chars.len()
+                        && (is_emoji_base(chars[i]) || is_keycap_base(chars[i]))
+                    {
+                        i += 1;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    break;
+                }
+            }
+        } else {
+            return None;
+        }
+        clusters.push(chars[start..i].iter().collect());
+        if clusters.len() > 3 {
+            return None;
+        }
+    }
+    Some(clusters)
+}
+
+/// Number of emoji when the whole message is 1-3 emoji (whitespace ignored).
+pub fn emoji_only_count(text: &str) -> Option<usize> {
+    emoji_only_clusters(text).map(|clusters| clusters.len())
+}
+
+/// One-line label used for reply previews. Media without a caption must not degrade to
+/// "[media]": Telegram shows a readable type there, and reply-to-voice/photo previews rely on it.
+pub(crate) fn message_preview_text(message: &Message) -> String {
+    let text = message.text.trim();
+    if message.is_voice {
+        return "Voice message".to_string();
+    }
+    if message.is_video_note {
+        return "Video message".to_string();
+    }
+    if message.media_kind == "sticker" {
+        return "Sticker".to_string();
+    }
+    if !text.is_empty() {
+        return text.chars().take(80).collect();
+    }
+    match message.media_kind.as_str() {
+        "photo" => "Photo".to_string(),
+        "video" => "Video".to_string(),
+        "animation" => "GIF".to_string(),
+        "audio" => "Audio".to_string(),
+        "document" => {
+            if message.file_name.is_empty() {
+                "Document".to_string()
+            } else {
+                message.file_name.clone()
+            }
+        }
+        _ if message.is_service && !message.service_text.is_empty() => {
+            message.service_text.clone()
+        }
+        _ => "Message".to_string(),
+    }
+}
+
 /// Number of waveform bars for a voice note. Short clips get fewer bars so the bubble is
 /// narrower; long clips cap at 36 bars (~276px with the current bar metrics).
 pub(crate) fn voice_waveform_bars(duration_secs: i32) -> usize {
@@ -1351,7 +1550,7 @@ pub fn parse_message(chat_id: i64, raw: &Value) -> Option<Message> {
             video_thumb_id(content.get("video")),
         ),
         "messageAnimation" => (
-            caption.to_string(),
+            if caption.is_empty() { "GIF".to_string() } else { caption.to_string() },
             thumbnail(content.get("animation")),
             None,
             video_thumb_id(content.get("animation")),
@@ -1401,11 +1600,59 @@ pub fn parse_message(chat_id: i64, raw: &Value) -> Option<Message> {
                 .unwrap_or("");
             (format!("{name}").trim().to_string(), None, None, None)
         }
-        "messageSticker" => ("Sticker".to_string(), None, None, None),
-        "messagePoll" => ("Poll".to_string(), None, None, None),
+        "messageSticker" => {
+            let sticker = content.get("sticker");
+            (String::new(), thumbnail(sticker), None, video_thumb_id(sticker))
+        }
+        "messagePoll" => (poll_preview(content), None, None, None),
+        "messageLocation" => (location_preview(content.get("location")), None, None, None),
+        "messageVenue" => {
+            let venue = content.get("venue");
+            let title = venue.and_then(|v| v.get("title")).and_then(Value::as_str).unwrap_or("");
+            let address = venue.and_then(|v| v.get("address")).and_then(Value::as_str).unwrap_or("");
+            (format!("Venue: {} {}", title, address).trim().to_string(), None, None, None)
+        }
+        "messageContact" => {
+            let contact = content.get("contact");
+            let first = contact.and_then(|c| c.get("first_name")).and_then(Value::as_str).unwrap_or("");
+            let last = contact.and_then(|c| c.get("last_name")).and_then(Value::as_str).unwrap_or("");
+            let phone = contact.and_then(|c| c.get("phone_number")).and_then(Value::as_str).unwrap_or("");
+            (format!("Contact: {} {}\n{}", first, last, phone).trim().to_string(), None, None, None)
+        }
         "messageService" => (String::new(), None, None, None),
-        other => (format!("[{other}]"), None, None, None),
+        other => (format!("[{}]", other.trim_start_matches("message")), None, None, None),
     };
+
+    let mut text = text;
+    if raw.get("forward_info").is_some() {
+        if text.is_empty() {
+            text = "Forwarded message".to_string();
+        } else {
+            text = format!("Forwarded message\n{text}");
+        }
+    }
+    if content_type == "messageText" {
+        if let Some(preview) = content.get("link_preview") {
+            let title = preview.get("title").and_then(Value::as_str).unwrap_or("");
+            let description = preview.get("description").and_then(Value::as_str).unwrap_or("");
+            let url = preview.get("url").and_then(Value::as_str).unwrap_or("");
+            let mut extra = String::new();
+            for part in [title, description, url] {
+                if !part.is_empty() && !text.contains(part) {
+                    if !extra.is_empty() {
+                        extra.push('\n');
+                    }
+                    extra.push_str(part);
+                }
+            }
+            if !extra.is_empty() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&extra);
+            }
+        }
+    }
 
     let mime_type = match content_type {
         "messageDocument" => content.get("document").and_then(|d| d.get("mime_type")).and_then(Value::as_str),
@@ -1804,6 +2051,36 @@ fn service_description(content: &Value) -> String {
     }
 }
 
+fn formatted_text(value: Option<&Value>) -> String {
+    value
+        .and_then(|v| v.get("text").and_then(Value::as_str).or_else(|| v.as_str()))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn poll_preview(content: &Value) -> String {
+    let poll = content.get("poll");
+    let question = formatted_text(poll.and_then(|p| p.get("question")));
+    let mut result = if question.is_empty() { "Poll".to_string() } else { question };
+    if let Some(options) = poll.and_then(|p| p.get("options")).and_then(Value::as_array) {
+        for option in options.iter().take(5) {
+            let text = formatted_text(option.get("text"));
+            if !text.is_empty() {
+                result.push_str("\n• ");
+                result.push_str(&text);
+            }
+        }
+    }
+    result
+}
+
+fn location_preview(location: Option<&Value>) -> String {
+    let Some(location) = location else { return "Location".to_string() };
+    let lat = location.get("latitude").and_then(Value::as_f64).unwrap_or(0.0);
+    let lon = location.get("longitude").and_then(Value::as_f64).unwrap_or(0.0);
+    format!("Location: {lat:.5}, {lon:.5}")
+}
+
 fn thumbnail(media: Option<&Value>) -> Option<DecodedImage> {
     media
         .and_then(|m| m.get("minithumbnail"))
@@ -1872,6 +2149,59 @@ mod wrapper_tests {
     }
 
     #[test]
+    fn poll_location_contact_and_unknown_have_readable_text() {
+        let poll = parse_message(1, &raw_message(json!({
+            "@type": "messagePoll",
+            "poll": {
+                "question": { "text": "Best option?" },
+                "options": [ { "text": { "text": "One" } }, { "text": { "text": "Two" } } ]
+            }
+        }))).unwrap();
+        assert!(poll.text.contains("Best option?"));
+        assert!(poll.text.contains("One"));
+
+        let location = parse_message(1, &raw_message(json!({
+            "@type": "messageLocation",
+            "location": { "latitude": 1.25, "longitude": 2.5 }
+        }))).unwrap();
+        assert!(location.text.contains("1.25000"));
+
+        let contact = parse_message(1, &raw_message(json!({
+            "@type": "messageContact",
+            "contact": { "first_name": "Ada", "last_name": "Lovelace", "phone_number": "+100" }
+        }))).unwrap();
+        assert!(contact.text.contains("Ada"));
+        assert!(contact.text.contains("+100"));
+
+        let unknown = parse_message(1, &raw_message(json!({ "@type": "messageNewThing" }))).unwrap();
+        assert_eq!(unknown.text, "[NewThing]");
+    }
+
+    #[test]
+    fn forwarded_link_preview_is_visible() {
+        let raw = json!({
+            "id": 12,
+            "date": 1_700_000_000,
+            "is_outgoing": false,
+            "sender_id": { "@type": "messageSenderUser", "user_id": 7 },
+            "forward_info": { "origin": { "@type": "messageOriginUser", "sender_user_id": 7 } },
+            "content": {
+                "@type": "messageText",
+                "text": { "text": "Look at this" },
+                "link_preview": {
+                    "title": "Example",
+                    "description": "Preview",
+                    "url": "https://example.com"
+                }
+            }
+        });
+        let message = parse_message(1, &raw).unwrap();
+        assert!(message.text.starts_with("Forwarded message"));
+        assert!(message.text.contains("Example"));
+        assert!(message.text.contains("https://example.com"));
+    }
+
+    #[test]
     fn pdf_document_stays_external_document() {
         let raw = raw_message(json!({
             "@type": "messageDocument",
@@ -1922,6 +2252,30 @@ mod cache_state_tests {
         let message = parse_message(1, &raw).expect("message");
         assert_eq!(message.local_path, "/tmp/cached.pdf");
         assert!(message.download_completed);
+    }
+}
+
+#[cfg(test)]
+mod emoji_tests {
+    use super::emoji_only_count;
+
+    #[test]
+    fn emoji_only_messages_are_detected_with_clusters() {
+        assert_eq!(emoji_only_count("\u{1F600}"), Some(1));
+        assert_eq!(emoji_only_count("  \u{1F600}  \u{1F389}  "), Some(2));
+        assert_eq!(emoji_only_count("\u{1F600}\u{1F389}\u{2764}\u{FE0F}"), Some(3));
+        assert_eq!(emoji_only_count("\u{2764}\u{FE0F}"), Some(1));
+        assert_eq!(emoji_only_count("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"), Some(1));
+        assert_eq!(emoji_only_count("\u{1F1FA}\u{1F1E6}"), Some(1));
+        assert_eq!(emoji_only_count("1\u{FE0F}\u{20E3}"), Some(1));
+    }
+
+    #[test]
+    fn mixed_text_and_long_runs_are_not_big_emoji() {
+        assert_eq!(emoji_only_count("hello \u{1F600}"), None);
+        assert_eq!(emoji_only_count("\u{1F600}\u{1F600}\u{1F600}\u{1F600}"), None);
+        assert_eq!(emoji_only_count("123"), None);
+        assert_eq!(emoji_only_count(""), None);
     }
 }
 

@@ -27,6 +27,8 @@ export component AppWindow inherits Window {
     title: "Mortal";
     preferred-width: 980px;
     preferred-height: 680px;
+    min-width: 700px;
+    min-height: 480px;
     background: Theme.bg;
 
     in property <string> screen: Screens.connecting;
@@ -68,7 +70,6 @@ export component AppWindow inherits Window {
     in property <[ChatItem]> forward_items: [];
     in property <string> forward_message_id: "";
     in-out property <int> open_chat_scroll_token: 0;
-    in-out property <int> open_chat_preserve_scroll: 0;
     in-out property <int> open_chat_jump_index: -1;
     in-out property <bool> chat_follow_bottom: true;
     in-out property <string> draft_text: "";
@@ -79,6 +80,9 @@ export component AppWindow inherits Window {
     in-out property <bool> notifications_enabled: true;
     in-out property <bool> notification_sound: true;
     in-out property <bool> auto_download_media: true;
+    in-out property <bool> unlimited_cache: false;
+    in-out property <int> cache_limit_mb: 512;
+    in-out property <int> message_page_size: 100;
     in-out property <bool> hide_muted_chats: false;
     in-out property <bool> archive_keep_forever: true;
     in-out property <int> theme_mode: 0;
@@ -104,10 +108,19 @@ export component AppWindow inherits Window {
     callback player_volume_changed(int);
     callback inline_toggle(string);
     callback inline_seek(string, float);
+    callback inline_seek_begin(string);
+    callback inline_seek_at(string, float, float, float);
+    callback composer_paste();
+    callback composer_paste_text(int, int);
+    callback composer_check_clipboard();
+    in-out property <bool> open_chat_clipboard_has_text: false;
+    in-out property <int> open_chat_composer_caret_request: -1;
     callback inline_stop();
+    callback scroll_position(length, length, int);
     callback load_newer_messages();
 
     in property <bool> showing_settings: false;
+    default-font-family: "Mortal Sans Emoji";
 
     // Full-size image viewer.
     in property <bool> viewer_visible: false;
@@ -161,6 +174,9 @@ export component AppWindow inherits Window {
     callback notifications_changed(bool);
     callback notification_sound_changed(bool);
     callback auto_download_media_changed(bool);
+    callback unlimited_cache_changed(bool);
+    callback cache_limit_changed(int);
+    callback message_page_size_changed(int);
     callback hide_muted_chats_changed(bool);
     callback archive_keep_forever_changed(bool);
     callback theme_changed(int);
@@ -199,13 +215,16 @@ export component AppWindow inherits Window {
     callback profile_tab_changed(int);
     callback profile_chat_clicked(string);
     callback load_more_chats();
+    in-out property <int> anchor_capture_token: 0;
+    public function capture_scroll_anchor() {
+        anchor_capture_token += 1;
+    }
     callback chat_visible_range(int, int);
     callback open_archive();
     callback close_archive();
     callback refresh_archive();
     callback archive_open_media(int);
     // Forwarded from ConversationView: real measured height of a message row.
-    callback row_measured(string, length);
 
     if screen == Screens.connecting: Rectangle {
         Text {
@@ -387,7 +406,6 @@ export component AppWindow inherits Window {
             editing: editing_message_id != "";
             reply_preview: root.reply_preview;
             scroll_token <=> open_chat_scroll_token;
-            preserve_scroll <=> open_chat_preserve_scroll;
             draft_text <=> draft_text;
             send_clicked => { send_message(); }
             attach_clicked => { attach_clicked(); }
@@ -396,7 +414,15 @@ export component AppWindow inherits Window {
             media_clicked(id) => { root.media_clicked(id); }
             inline_toggle(id) => { root.inline_toggle(id); }
             inline_seek(id, fraction) => { root.inline_seek(id, fraction); }
-            scrolled_away => { root.inline_stop(); }
+            inline_seek_begin(id) => { root.inline_seek_begin(id); }
+            inline_seek_at(id, x, y, size) => { root.inline_seek_at(id, x, y, size); }
+            composer_paste => { root.composer_paste(); }
+            composer_paste_text(cursor, anchor) => { root.composer_paste_text(cursor, anchor); }
+            composer_check_clipboard => { root.composer_check_clipboard(); }
+            composer_clipboard_has_text <=> root.open_chat_clipboard_has_text;
+            composer_caret_request <=> root.open_chat_composer_caret_request;
+            anchor_capture_token <=> root.anchor_capture_token;
+            scroll_position(y, height, count) => { root.scroll_position(y, height, count); }
             scrolled_near_bottom => { root.load_newer_messages(); }
             edit_requested(id) => { root.message_edit(id); }
             delete_requested(id) => { root.message_delete(id); }
@@ -415,7 +441,6 @@ export component AppWindow inherits Window {
             pinned_next => { root.pinned_next(); }
             cancel_edit => { root.cancel_edit(); }
             scrolled_near_top => { load_older_messages(); }
-            row_measured(id, height) => { root.row_measured(id, height); }
             closed => { close_chat(); }
         }
 
@@ -467,6 +492,9 @@ export component AppWindow inherits Window {
                 notifications_changed(enabled) => { root.notifications_changed(enabled); }
                 notification_sound_changed(enabled) => { root.notification_sound_changed(enabled); }
                 auto_download_media_changed(enabled) => { root.auto_download_media_changed(enabled); }
+            unlimited_cache_changed(enabled) => { root.unlimited_cache_changed(enabled); }
+            cache_limit_changed(mb) => { root.cache_limit_changed(mb); }
+            message_page_size_changed(size) => { root.message_page_size_changed(size); }
                 hide_muted_chats_changed(hidden) => { root.hide_muted_chats_changed(hidden); }
                 archive_keep_forever_changed(keep) => { root.archive_keep_forever_changed(keep); }
                 theme_changed(mode) => { root.theme_changed(mode); }

@@ -9,9 +9,11 @@ fn local(unix: i64) -> Option<chrono::DateTime<Local>> {
     Local.timestamp_opt(unix, 0).single()
 }
 
-/// "14:32" for a message bubble.
+/// "14:32:07" for a message bubble/archive row. Chat-list rows keep the short form.
 pub fn message_time(unix: i64) -> String {
-    local(unix).map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
+    local(unix)
+        .map(|d| d.format("%H:%M:%S").to_string())
+        .unwrap_or_default()
 }
 
 /// Stable per-day key used to decide where date separators go.
@@ -41,6 +43,13 @@ pub fn duration_label(seconds: i32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// Voice notes are often stored with a floored one-second duration in TDLib, while Telegram's
+/// UI rounds the short clip up (1 -> 2). Keep audio/video durations exact.
+pub fn voice_duration_label(seconds: i32) -> String {
+    let seconds = seconds.max(0);
+    duration_label(if seconds == 1 { 2 } else { seconds })
+}
+
 /// Telegram-style chat list timestamp: time for today, day/month for this year, full date before.
 pub fn chat_time(unix: i64) -> String {
     let Some(dt) = local(unix) else { return String::new() };
@@ -51,5 +60,18 @@ pub fn chat_time(unix: i64) -> String {
         dt.format("%d.%m").to_string()
     } else {
         dt.format("%d.%m.%Y").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_voice_one_second_rounds_to_two() {
+        assert_eq!(voice_duration_label(1), "0:02");
+        assert_eq!(voice_duration_label(2), "0:02");
+        assert_eq!(voice_duration_label(10), "0:10");
+        assert_eq!(voice_duration_label(61), "1:01");
     }
 }

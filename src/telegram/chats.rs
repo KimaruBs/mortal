@@ -32,6 +32,7 @@ pub struct ChatSummary {
     pub unread_count: i32,
     pub last_message_preview: String,
     pub last_message_date: i64,
+    pub last_message_id: i64,
     pub last_message_outgoing: bool,
     pub avatar: Option<DecodedImage>,
     /// TDLib file id of the small profile photo, used to replace the blurry minithumbnail with
@@ -358,19 +359,42 @@ impl Chats {
         else {
             return Vec::new();
         };
-        resp.get("chat_ids")
+        let ids: Vec<i64> = resp
+            .get("chat_ids")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_i64)
             .take(30)
-            .map(|chat_id| ProfileChatItem {
-                chat_id,
-                title: format!("Chat {chat_id}"),
-                subtitle: String::new(),
-                initial: "#".to_string(),
-            })
-            .collect()
+            .collect();
+        let order: HashMap<i64, usize> =
+            ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut out: Vec<ProfileChatItem> = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(FETCH_CONCURRENCY) {
+            let mut set = JoinSet::new();
+            for &chat_id in chunk {
+                let this = self.clone();
+                set.spawn(async move { (chat_id, this.fetch_chat(chat_id).await) });
+            }
+            while let Some(result) = set.join_next().await {
+                if let Ok((chat_id, Some(summary))) = result {
+                    let initial = summary
+                        .title
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>())
+                        .unwrap_or_else(|| "#".to_string());
+                    out.push(ProfileChatItem {
+                        chat_id,
+                        title: summary.title,
+                        subtitle: summary.last_message_preview,
+                        initial,
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|item| order.get(&item.chat_id).copied().unwrap_or(usize::MAX));
+        out
     }
 
     /// Profile information for the profile panel: name, type, username, member count and bio.
@@ -735,6 +759,10 @@ impl Chats {
             .and_then(|m| m.get("date"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let last_message_id = last_message
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         let last_message_outgoing = last_message
             .and_then(|m| m.get("is_outgoing"))
             .and_then(Value::as_bool)
@@ -824,6 +852,7 @@ impl Chats {
             unread_count,
             last_message_preview,
             last_message_date,
+            last_message_id,
             last_message_outgoing,
             avatar,
             avatar_file_id,

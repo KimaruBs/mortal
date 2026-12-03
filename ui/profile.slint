@@ -94,14 +94,17 @@ export component ProfileView inherits Rectangle {
         if username != "": Text { text: "@" + username; color: Theme.accent; font-size: 13px; horizontal-alignment: center; }
 
         HorizontalLayout {
+            width: 100%;
+            height: 30px;
             spacing: 4px;
-            alignment: center;
+            Rectangle { horizontal-stretch: 1; }
             AppButton { text: "Info"; compact: true; primary: tab == 0; clicked => { tab = 0; tab_changed(0); } }
             AppButton { text: "Media"; compact: true; primary: tab == 1; clicked => { tab = 1; tab_changed(1); } }
             AppButton { text: "Files"; compact: true; primary: tab == 2; clicked => { tab = 2; tab_changed(2); } }
             AppButton { text: "Voice"; compact: true; primary: tab == 3; clicked => { tab = 3; tab_changed(3); } }
             AppButton { text: "Links"; compact: true; primary: tab == 4; clicked => { tab = 4; tab_changed(4); } }
             AppButton { text: "Chats"; compact: true; primary: tab == 5; clicked => { tab = 5; tab_changed(5); } }
+            Rectangle { horizontal-stretch: 1; }
         }
 
         Rectangle { height: 1px; background: Theme.divider; }

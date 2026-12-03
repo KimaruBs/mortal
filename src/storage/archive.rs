@@ -134,7 +134,10 @@ impl<'a> Archive<'a> {
                 media_width = CASE WHEN excluded.media_png IS NULL THEN seen_messages.media_width ELSE excluded.media_width END,
                 media_height = CASE WHEN excluded.media_png IS NULL THEN seen_messages.media_height ELSE excluded.media_height END,
                 media_kind = excluded.media_kind,
-                media_file_id = excluded.media_file_id",
+                media_file_id = excluded.media_file_id,
+                -- Seeing the live message again proves it is not deleted. This also
+                -- cleans old false-positive archive rows from previous builds.
+                deleted_at = 0",
             params![chat_id, message_id, chat_title, sender_name, text, date, is_outgoing as i64, media, width, height, media_kind, media_file_id],
         )?;
         Ok(())
@@ -250,6 +253,16 @@ impl<'a> Archive<'a> {
         Ok(())
     }
 
+    /// Clear a false archive deletion once TDLib confirms the message is still live.
+    pub fn clear_deleted(&self, chat_id: i64, message_id: i64) -> rusqlite::Result<()> {
+        self.db.conn().execute(
+            "UPDATE seen_messages SET deleted_at = 0
+             WHERE chat_id = ?1 AND message_id = ?2",
+            params![chat_id, message_id],
+        )?;
+        Ok(())
+    }
+
     /// Deleted messages for one chat, with enough data to put them back into the conversation
     /// timeline after the chat is reopened.
     pub fn deleted_for_chat(&self, chat_id: i64, limit: i64) -> rusqlite::Result<Vec<DeletedChatMessage>> {
@@ -341,4 +354,58 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> (Database, std::path::PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("mortal-archive-{name}-{stamp}.sqlite3"));
+        let db = Database::open(path.to_string_lossy().as_ref()).unwrap();
+        (db, path)
+    }
+
+    fn record(archive: &Archive<'_>, id: i64, date: i64) {
+        archive
+            .record_message(1, "Chat", id, "Alice", "text", date, false, None, None, "")
+            .unwrap();
+    }
+
+    #[test]
+    fn seeing_a_live_message_clears_a_false_deleted_row() {
+        let (db, path) = temp_db("clear-false");
+        let archive = Archive::new(&db);
+        record(&archive, 10, 100);
+        archive.mark_deleted(1, 10).unwrap();
+        assert_eq!(archive.deleted_for_chat(1, 100).unwrap().len(), 1);
+
+        // The live message is seen again: it must disappear from the deleted list.
+        record(&archive, 10, 100);
+        assert!(archive.deleted_for_chat(1, 100).unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn explicit_clear_deleted_and_multiple_dates_are_preserved() {
+        let (db, path) = temp_db("dates");
+        let archive = Archive::new(&db);
+        record(&archive, 20, 100);
+        record(&archive, 21, 200);
+        record(&archive, 22, 300);
+        archive.mark_deleted(1, 20).unwrap();
+        archive.mark_deleted(1, 21).unwrap();
+        assert_eq!(archive.deleted_for_chat(1, 100).unwrap().len(), 2);
+        archive.clear_deleted(1, 21).unwrap();
+        let left = archive.deleted_for_chat(1, 100).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].message_id, 20);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
 }

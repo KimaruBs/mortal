@@ -49,6 +49,9 @@ pub enum UiCommand {
     SetArchiveKeepForever(bool),
     SetNotificationSound(bool),
     SetAutoDownloadMedia(bool),
+    SetUnlimitedCache(bool),
+    SetCacheLimitMb(i32),
+    SetMessagePageSize(i32),
     RequestSessions,
     TerminateSession(i64),
     DownloadMedia { chat_id: i64, message_id: i64, file_id: i32, file_name: String, dest: Option<String> },
@@ -75,6 +78,9 @@ pub enum CoreEvent {
         archive_keep_forever: bool,
         notification_sound: bool,
         auto_download_media: bool,
+        unlimited_cache: bool,
+        cache_limit_mb: i32,
+        message_page_size: i32,
     },
     ChatListLoading(bool),
     ChatListLoaded(Vec<ChatSummary>),
@@ -107,6 +113,8 @@ pub enum CoreEvent {
     Info(String),
     ChatUpdated(ChatSummary),
     MessagesLoaded { chat_id: i64, messages: Vec<Message>, is_initial_page: bool },
+    /// Verified archived deletions, merged after the live page has already painted.
+    ArchivedMessages { chat_id: i64, messages: Vec<Message> },
     MessagesAppended { chat_id: i64, messages: Vec<Message> },
     /// `notify` is the core's notification policy decision (not outgoing, chat not muted, not
     /// a stale backlog message, rate-limited). The UI additionally skips the currently open chat.

@@ -89,7 +89,8 @@ impl Database {
                 peer_user_id    INTEGER,
                 pinned_message_id INTEGER NOT NULL DEFAULT 0,
                 is_channel      INTEGER NOT NULL DEFAULT 0,
-                avatar_png      BLOB
+                avatar_png      BLOB,
+                last_message_id INTEGER NOT NULL DEFAULT 0
             );
             "#,
         )?;
@@ -110,6 +111,23 @@ impl Database {
                 "ALTER TABLE seen_messages ADD COLUMN media_path TEXT;
                  ALTER TABLE seen_messages ADD COLUMN media_kind TEXT NOT NULL DEFAULT '';
                  ALTER TABLE seen_messages ADD COLUMN media_file_id INTEGER;",
+            );
+        }
+
+        let mut has_last_message_id = false;
+        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(chat_summary_cache)") {
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) {
+                for name in rows.flatten() {
+                    if name == "last_message_id" {
+                        has_last_message_id = true;
+                    }
+                }
+            }
+        }
+        if !has_last_message_id {
+            let _ = conn.execute(
+                "ALTER TABLE chat_summary_cache ADD COLUMN last_message_id INTEGER NOT NULL DEFAULT 0",
+                [],
             );
         }
 

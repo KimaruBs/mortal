@@ -7,8 +7,18 @@ export struct MessageItem {
     sender_name: string,
     text: string,
     text_columns: int,
+    is_big_emoji: bool,
+    big_emoji_size: int,
+    big_emoji_width: int,
+    big_emoji_count: int,
+    big_emoji_0: image,
+    big_emoji_1: image,
+    big_emoji_2: image,
     is_outgoing: bool,
     time_label: string,
+    date_unix: int,
+    show_sender: bool,
+    grouped: bool,
     is_read: bool,
     sending: string,
     views_label: string,
@@ -49,8 +59,6 @@ export struct MessageItem {
     date_label: string,
     show_date: bool,
     photo_loading: bool,
-    row_height: int,
-    row_y: int,
     reveal: bool,
 }
 
@@ -76,7 +84,6 @@ export component ConversationView inherits Rectangle {
     in property <string> reply_preview: "";
     in-out property <string> draft_text: "";
     in-out property <int> scroll_token: 0;
-    in-out property <int> preserve_scroll: 0;
     in-out property <bool> follow_bottom: true;
     callback send_clicked();
     callback attach_clicked();
@@ -85,6 +92,11 @@ export component ConversationView inherits Rectangle {
     callback media_clicked(string);
     callback inline_toggle(string);
     callback inline_seek(string, float);
+    callback inline_seek_begin(string);
+    callback inline_seek_at(string, float, float, float);
+    callback composer_paste();
+    callback composer_paste_text(int, int);
+    callback composer_check_clipboard();
     callback scrolled_away();
     callback scrolled_near_bottom();
     callback edit_requested(string);
@@ -104,31 +116,52 @@ export component ConversationView inherits Rectangle {
     callback pinned_next();
     callback cancel_edit();
     callback scrolled_near_top();
-    // Slint reports the real laid-out height of each row; Rust uses it for row offsets and
-    // total scroll height instead of guessing wrapped-line counts.
-    callback row_measured(string, length);
+    callback scroll_position(length, length, int);
     callback closed();
 
     background: Theme.bg;
 
-    changed scroll_token => {
-        follow_bottom = true;
-        list.content-x = 0px;
-        list.content-y = -max(0px, list.content-height - list.visible-height);
+    property <bool> pending_bottom: false;
+    property <bool> anchor_pending: false;
+    property <length> anchor_y: 0px;
+    property <length> anchor_height: 0px;
+    property <length> conversation-content-height: list.content-height;
+    in-out property <int> anchor_capture_token: 0;
+    changed anchor_capture_token => {
+        anchor_y = list.content-y;
+        anchor_height = list.content-height;
+        anchor_pending = true;
     }
-
-    changed preserve_scroll => {
-        if (preserve_scroll != 0) {
-            list.content-y -= preserve_scroll * 1px;
-            preserve_scroll = 0;
+    changed conversation-content-height => {
+        if (anchor_pending) {
+            // Keep the same visible content when a page is inserted above or below.
+            // This uses Slint's real laid-out content height, never row estimates.
+            list.content-y = anchor_y - (list.content-height - anchor_height);
+            anchor_pending = false;
+        } else if (pending_bottom) {
+            list.content-y = -max(0px, list.content-height - list.visible-height);
+            pending_bottom = false;
         }
     }
+    changed scroll_token => {
+        // Explicit "new message" / initial-load request only.
+        pending_bottom = true;
+    }
 
+    in-out property <bool> composer_clipboard_has_text: false;
+    in-out property <int> focus_token: 0;
+    in-out property <int> composer_caret_request: -1;
     in-out property <int> jump_index: -1;
+    public function scroll_to_row(y: length) {
+        list.content-y = -max(0px, y - 40px);
+        follow_bottom = false;
+        jump_index = -1;
+    }
+
     changed jump_index => {
         if (jump_index >= 0 && jump_index < messages.length) {
+            follow_bottom = false;
             list.content-x = 0px;
-            list.content-y = -max(0px, messages[jump_index].row_y * 1px - 40px);
         }
         jump_index = -1;
     }
@@ -326,38 +359,36 @@ export component ConversationView inherits Rectangle {
                 height: 100%;
                 vertical-scrollbar-policy: always-off;
                 horizontal-scrollbar-policy: always-off;
-                // Never let a wide row define the horizontal content size. Rows are bound to
-                // the visible viewport below, so content always scrolls vertically only.
                 content-width: list.visible-width;
-                content-height: messages.length > 0
-                    ? (messages[messages.length - 1].row_y + messages[messages.length - 1].row_height) * 1px
-                    : 0px;
+                content-height: message_column.preferred-height;
 
                 // Infinite scroll towards older history: content-y is 0 at the top.
                 scrolled => {
-                    follow_bottom = list.content-height + list.content-y - list.visible-height < 200px;
+                    // Only a real near-bottom position enables follow mode.
+                    follow_bottom = list.content-height + list.content-y - list.visible-height < 24px;
+                    root.scroll_position(list.content-y, list.content-height, messages.length);
                     if (messages.length > 0 && list.content-y > -600px) {
                         scrolled_near_top();
                     }
-                    scrolled_away();
                     if (list.content-height + list.content-y - list.visible-height < 320px) {
                         scrolled_near_bottom();
                     }
                 }
 
-                Rectangle {
+                message_column := VerticalLayout {
                     width: list.visible-width;
-                    height: messages.length > 0
-                        ? (messages[messages.length - 1].row_y + messages[messages.length - 1].row_height) * 1px
-                        : 0px;
-                    clip: true;
-                    for item in messages: Rectangle {
-                    y: item.row_y * 1px;
-                    // The real height of the rendered content; reported back to Rust below.
+                for item[index] in messages: Rectangle {
+                    // The layout owns y and height. A jump request is answered by the target
+                    // row itself using its real laid-out y, not a Rust estimate.
                     height: row_stack.preferred-height;
                     width: 100%;
                     clip: true;
-                    changed height => { root.row_measured(item.message_id, self.height); }
+                    property <int> jump-marker: root.jump_index;
+                    changed jump-marker => {
+                        if (jump-marker == index) {
+                            root.scroll_to_row(self.y);
+                        }
+                    }
 
                     // New rows fade in instead of popping in abruptly. `reveal` starts false
                     // only for freshly appended messages; Rust flips it one frame later so
@@ -405,17 +436,32 @@ export component ConversationView inherits Rectangle {
                         // window edge.
                         padding-left: 4px;
                         padding-right: 14px;
-                        padding-top: 4px;
-                        padding-bottom: 4px;
+                        padding-top: item.grouped ? 0px : 2px;
+                        padding-bottom: 2px;
                         alignment: item.is_outgoing ? end : start;
 
                         Rectangle {
                             // Video notes are not bubbles: a single transparent square that
                             // contains the circular video. Everything else keeps the compact
                             // intrinsic-width bubble.
-                            property <length> note-size: max(180px, min(232px, parent.width - 24px));
+                            property <length> note-size: max(240px, min(280px, parent.width - 24px));
+                            property <bool> plain-media: item.media_kind == "photo"
+                                || item.media_kind == "video"
+                                || item.media_kind == "animation"
+                                || item.media_kind == "sticker";
+                            property <bool> media-caption: self.plain-media && item.text != "";
+                            property <bool> menu-open: false;
+                            property <length> story-width: item.media_kind == "sticker"
+                                ? 180px
+                                : 296px;
                             height: item.is_video_note ? self.note-size : bubble_content.preferred-height;
-                            width: item.is_video_note
+                            width: item.is_big_emoji
+                                ? min(parent.width - 24px,
+                                      max(item.big_emoji_width * 1px,
+                                          item.reply_preview != "" ? 150px : 0px))
+                                : self.plain-media
+                                ? min(parent.width - 24px, self.story-width)
+                                : item.is_video_note
                                 ? self.note-size
                                 : item.is_voice
                                     ? min(parent.width - 24px, 300px,
@@ -429,11 +475,11 @@ export component ConversationView inherits Rectangle {
                                             : item.has_photo
                                                 ? min(parent.width - 24px, 296px)
                                                 : min(parent.width - 24px, 520px,
-                                              max(84px,
+                                              max(130px,
                                                   max(item.text_columns * 7px + 24px,
                                                       (item.views_label.character-count + item.time_label.character-count + 4) * 6px + 26px)));
-                            border-radius: item.is_video_note ? 0px : 14px;
-                            background: item.is_video_note
+                            border-radius: item.is_video_note || item.is_big_emoji || self.plain-media ? 0px : 14px;
+                            background: item.is_video_note || item.is_big_emoji || self.plain-media
                                 ? transparent
                                 : (item.is_outgoing
                                     ? (bubble-hover.has-hover ? Theme.bubble-out-hover : Theme.bubble-out)
@@ -447,7 +493,8 @@ export component ConversationView inherits Rectangle {
                                 pointer-event(pe) => {
                                     if (pe.kind == PointerEventKind.down
                                         && pe.button == PointerEventButton.right) {
-                                        context-menu.show();
+                                        menu-open = true;
+                                                context-menu.show();
                                     }
                                 }
                             }
@@ -456,31 +503,46 @@ export component ConversationView inherits Rectangle {
                                 x: 0px;
                                 y: parent.height;
                                 width: 190px;
-                                height: 306px + (item.media_file_id != 0 ? 34px : 0px);
+                                height: menu_column.preferred-height + 2px;
 
                                 Rectangle {
                                     border-radius: 10px;
                                     background: Theme.sidebar;
                                     border-width: 1px;
                                     border-color: Theme.divider;
+                                    opacity: menu-open ? 1 : 0;
+                                    animate opacity { duration: 110ms; easing: ease-out; }
 
-                                    VerticalLayout {
+                                    menu_column := VerticalLayout {
                                         padding: 8px;
                                         spacing: 6px;
                                         HorizontalLayout {
                                             spacing: 3px;
-                                            AppButton { text: "\u{1F44D}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F44D}"); } }
-                                            AppButton { text: "\u{2764}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{2764}"); } }
-                                            AppButton { text: "\u{1F525}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F525}"); } }
-                                            AppButton { text: "\u{1F602}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F602}"); } }
-                                            AppButton { text: "\u{1F622}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F622}"); } }
+                                            AppButton { text: "\u{1F44D}"; width: 30px; compact: true; clicked => { menu-open = false;
+                                            context-menu.close(); reaction_requested(item.message_id, "\u{1F44D}"); } }
+                                            AppButton { text: "\u{2764}"; width: 30px; compact: true; clicked => { menu-open = false;
+                                            context-menu.close(); reaction_requested(item.message_id, "\u{2764}"); } }
+                                            AppButton { text: "\u{1F525}"; width: 30px; compact: true; clicked => { menu-open = false;
+                                            context-menu.close(); reaction_requested(item.message_id, "\u{1F525}"); } }
+                                            AppButton { text: "\u{1F602}"; width: 30px; compact: true; clicked => { menu-open = false;
+                                            context-menu.close(); reaction_requested(item.message_id, "\u{1F602}"); } }
+                                            AppButton { text: "\u{1F622}"; width: 30px; compact: true; clicked => { menu-open = false;
+                                            context-menu.close(); reaction_requested(item.message_id, "\u{1F622}"); } }
                                         }
-                                        AppButton { text: "Reply"; clicked => { context-menu.close(); reply_requested(item.message_id); } }
-                                        AppButton { text: "Forward"; clicked => { context-menu.close(); forward_requested(item.message_id); } }
-                                        AppButton { text: "Copy"; clicked => { context-menu.close(); copy_requested(item.message_id); } }
-                                        if item.media_file_id != 0: AppButton { text: "Download"; clicked => { context-menu.close(); download_requested(item.message_id); } }
-                                        if item.is_outgoing: AppButton { text: "Edit"; clicked => { context-menu.close(); edit_requested(item.message_id); } }
-                                        if item.is_outgoing: AppButton { text: "Delete"; clicked => { context-menu.close(); delete_requested(item.message_id); } }
+                                        AppButton { text: "Reply"; clicked => { menu-open = false;
+                                            context-menu.close(); reply_requested(item.message_id); } }
+                                        AppButton { text: "Forward"; clicked => { menu-open = false;
+                                            context-menu.close(); forward_requested(item.message_id); } }
+                                        if item.text != "": AppButton { text: "Copy"; clicked => { menu-open = false;
+                                            context-menu.close(); copy_requested(item.message_id); } }
+                                        if item.media_file_id != 0: AppButton { text: "Download"; clicked => { menu-open = false;
+                                            context-menu.close(); download_requested(item.message_id); } }
+                                        // editMessageText only accepts text messages; media captions
+                                        // need a different TDLib call.
+                                        if item.is_outgoing && item.media_kind == "": AppButton { text: "Edit"; clicked => { menu-open = false;
+                                            context-menu.close(); edit_requested(item.message_id); } }
+                                        AppButton { text: "Delete"; clicked => { menu-open = false;
+                                            context-menu.close(); delete_requested(item.message_id); } }
                                     }
                                 }
                             }
@@ -488,11 +550,11 @@ export component ConversationView inherits Rectangle {
                             bubble_content := VerticalLayout {
                                 // Video notes are just the circle: no bubble padding at all.
                                 // Other wrappers keep the compact 10px content gutter.
-                                padding-left: item.is_video_note ? 0px : ((item.has_photo) ? 4px : 10px);
-                                padding-right: item.is_video_note ? 0px : ((item.has_photo) ? 4px : 10px);
-                                padding-top: item.is_video_note ? 0px : ((item.has_photo) ? 2px : 4px);
-                                padding-bottom: item.is_video_note ? 0px : 3px;
-                                spacing: item.is_video_note ? 0px : 2px;
+                                padding-left: item.is_video_note || item.is_big_emoji || parent.plain-media ? 0px : ((item.has_photo) ? 4px : 10px);
+                                padding-right: item.is_video_note || item.is_big_emoji || parent.plain-media ? 0px : ((item.has_photo) ? 4px : 10px);
+                                padding-top: item.is_video_note || item.is_big_emoji || parent.plain-media ? 0px : ((item.has_photo) ? 2px : 4px);
+                                padding-bottom: item.is_video_note || item.is_big_emoji || parent.plain-media ? 0px : 3px;
+                                spacing: item.is_video_note || item.is_big_emoji || parent.plain-media ? 0px : 2px;
 
                                 if item.reply_preview != "" && !item.is_video_note: Rectangle {
                                     width: 100%;
@@ -531,11 +593,18 @@ export component ConversationView inherits Rectangle {
                                     TouchArea {
                                         width: 100%;
                                         height: 100%;
+                                        pointer-event(pe) => {
+                                            if (pe.kind == PointerEventKind.down
+                                                && pe.button == PointerEventButton.right) {
+                                                menu-open = true;
+                                                context-menu.show();
+                                            }
+                                        }
                                         clicked => { reply_jump(item.reply_to_message_id); }
                                     }
                                 }
 
-                                if !item.is_video_note && !item.is_outgoing && item.sender_name != "": Text {
+                                if !item.is_video_note && !item.is_big_emoji && !parent.plain-media && item.show_sender && !item.is_outgoing && item.sender_name != "": Text {
                                     text: item.sender_name;
                                     color: Theme.accent;
                                     font-size: 11px;
@@ -546,7 +615,7 @@ export component ConversationView inherits Rectangle {
 
                                 if item.is_video_note: Rectangle {
                                     // The circle itself is the whole row: no bubble background,
-                                    // no padding, no sender/time band.
+                                    // no central play button and no sender/time band.
                                     width: parent.width;
                                     height: parent.width;
                                     border-radius: parent.width / 2;
@@ -558,94 +627,107 @@ export component ConversationView inherits Rectangle {
                                         source: item.inline_active && item.inline_has_frame ? item.inline_frame : item.photo;
                                         image-fit: cover;
                                     }
-                                    if !item.has_photo && !item.media_loading && !(item.inline_active && !item.inline_has_frame): Text {
-                                        text: "\u{25B6}";
-                                        color: Theme.text-muted;
-                                        font-size: 42px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 100%;
-                                    }
                                     Rectangle {
                                         width: 100%;
                                         height: 100%;
                                         background: #22000000;
                                     }
-                                    if !item.media_loading && !(item.inline_active && !item.inline_has_frame): Rectangle {
-                                        width: 48px;
-                                        height: 48px;
-                                        border-radius: 24px;
-                                        x: (parent.width - self.width) / 2;
-                                        y: (parent.height - self.height) / 2;
-                                        background: Theme.accent;
-                                        if !(item.inline_active && item.inline_playing): Path {
-                                            width: 22px;
-                                            height: 22px;
-                                            x: (parent.width - self.width) / 2 + 2px;
-                                            y: (parent.height - self.height) / 2;
-                                            viewbox-width: 24;
-                                            viewbox-height: 24;
-                                            fill: #ffffff;
-                                            stroke-width: 0px;
-                                            commands: "M 8 5 L 19 12 L 8 19 Z";
-                                        }
-                                        if item.inline_active && item.inline_playing: Rectangle {
-                                            width: 5px;
-                                            height: 18px;
-                                            x: (parent.width - 14px) / 2;
-                                            y: (parent.height - 18px) / 2;
-                                            background: #ffffff;
-                                        }
-                                        if item.inline_active && item.inline_playing: Rectangle {
-                                            width: 5px;
-                                            height: 18px;
-                                            x: (parent.width + 4px) / 2;
-                                            y: (parent.height - 18px) / 2;
-                                            background: #ffffff;
-                                        }
+                                    // Thin progress ring around the circumference.
+                                    Path {
+                                        width: 100%;
+                                        height: 100%;
+                                        viewbox-width: 280;
+                                        viewbox-height: 280;
+                                        stroke-width: 3px;
+                                        stroke: #55ffffff;
+                                        commands: "M 140 3 A 137 137 0 1 1 139.9 3";
                                     }
-                                    // Thin playback/download progress line, inside the circle.
-                                    Rectangle {
-                                        width: parent.width - 56px;
-                                        height: 3px;
-                                        x: 28px;
-                                        y: parent.height - 16px;
-                                        border-radius: 2px;
-                                        background: #66ffffff;
-                                        Rectangle {
-                                            width: parent.width * (item.media_loading ? item.media_progress : item.inline_progress);
-                                            height: 3px;
-                                            border-radius: 2px;
-                                            background: Theme.accent;
-                                            animate width { duration: 120ms; easing: linear; }
+                                    if item.inline_progress > 0.001: Path {
+                                        width: 100%;
+                                        height: 100%;
+                                        viewbox-width: 280;
+                                        viewbox-height: 280;
+                                        stroke-width: 3px;
+                                        stroke: Theme.accent;
+                                        stroke-line-cap: round;
+                                        MoveTo { x: 140; y: 3; }
+                                        ArcTo {
+                                            radius-x: 137;
+                                            radius-y: 137;
+                                            x: 140 + 137 * sin(item.inline_progress * 360deg);
+                                            y: 140 - 137 * cos(item.inline_progress * 360deg);
+                                            large-arc: item.inline_progress > 0.5;
+                                            sweep: true;
                                         }
                                     }
                                     if item.media_loading || (item.inline_active && !item.inline_has_frame): Rectangle {
                                         width: 100%;
                                         height: 100%;
-                                        background: #88000000;
-                                        Spinner {
-                                            width: 34px;
-                                            height: 34px;
+                                        background: #66000000;
+                                        Rectangle {
+                                            width: 124px;
+                                            height: 38px;
+                                            border-radius: 19px;
                                             x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2 - 12px;
-                                        }
-                                        Text {
-                                            width: 100%;
-                                            y: (parent.height / 2) + 12px;
-                                            text: item.media_loading && item.media_progress_label != ""
-                                                ? item.media_progress_label
-                                                : "Loading\u{2026}";
-                                            color: #ffffff;
-                                            font-size: 11px;
-                                            horizontal-alignment: center;
+                                            y: (parent.height - self.height) / 2;
+                                            background: #cc000000;
+                                            Spinner {
+                                                width: 30px;
+                                                height: 30px;
+                                                x: 8px;
+                                                y: 4px;
+                                            }
+                                            Text {
+                                                x: 42px;
+                                                y: 0px;
+                                                width: 74px;
+                                                height: 38px;
+                                                text: item.media_loading && item.media_progress_label != ""
+                                                    ? item.media_progress_label
+                                                    : "Loading\u{2026}";
+                                                color: #ffffff;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
-                                    TouchArea {
+                                    seek-area := TouchArea {
                                         width: 100%;
                                         height: 100%;
-                                        clicked => { inline_toggle(item.message_id); }
+                                        property <bool> dragging: false;
+                                        property <length> start-x: 0px;
+                                        property <length> start-y: 0px;
+                                        pointer-event(pe) => {
+                                            if (pe.kind == PointerEventKind.down
+                                                && pe.button == PointerEventButton.right) {
+                                                menu-open = true;
+                                                context-menu.show();
+                                            } else if (pe.kind == PointerEventKind.down) {
+                                                self.dragging = false;
+                                                self.start-x = self.mouse-x;
+                                                self.start-y = self.mouse-y;
+                                            }
+                                        }
+                                        moved => {
+                                            if (self.pressed) {
+                                                let dx = self.mouse-x - self.start-x;
+                                                let dy = self.mouse-y - self.start-y;
+                                                if (!self.dragging
+                                                    && (dx > 4px || dx < -4px || dy > 4px || dy < -4px)) {
+                                                    self.dragging = true;
+                                                    root.inline_seek_begin(item.message_id);
+                                                }
+                                                if (self.dragging) {
+                                                    root.inline_seek_at(item.message_id, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px);
+                                                }
+                                            }
+                                        }
+                                        clicked => {
+                                            if (!self.dragging) {
+                                                inline_toggle(item.message_id);
+                                            }
+                                            self.dragging = false;
+                                        }
                                     }
                                 }
 
@@ -659,6 +741,7 @@ export component ConversationView inherits Rectangle {
                                         height: 32px;
                                         icon-size: 18px;
                                         clicked => { inline_toggle(item.message_id); }
+                                        right_clicked => { menu-open = true; context-menu.show(); }
                                     }
                                     Rectangle {
                                         // Voice width is driven by its waveform; audio by its title.
@@ -715,6 +798,10 @@ export component ConversationView inherits Rectangle {
                                                     height: 100%;
                                                     pointer-event(pe) => {
                                                         if (pe.kind == PointerEventKind.down
+                                                            && pe.button == PointerEventButton.right) {
+                                                            menu-open = true;
+                                                            context-menu.show();
+                                                        } else if (pe.kind == PointerEventKind.down
                                                             || (pe.kind == PointerEventKind.move && self.pressed)) {
                                                             inline_seek(item.message_id, self.mouse-x / parent.width);
                                                         }
@@ -738,6 +825,10 @@ export component ConversationView inherits Rectangle {
                                                     height: 100%;
                                                     pointer-event(pe) => {
                                                         if (pe.kind == PointerEventKind.down
+                                                            && pe.button == PointerEventButton.right) {
+                                                            menu-open = true;
+                                                            context-menu.show();
+                                                        } else if (pe.kind == PointerEventKind.down
                                                             || (pe.kind == PointerEventKind.move && self.pressed)) {
                                                             inline_seek(item.message_id, self.mouse-x / parent.width);
                                                         }
@@ -761,6 +852,7 @@ export component ConversationView inherits Rectangle {
                                             height: 44px;
                                             icon-size: 24px;
                                             clicked => { media_clicked(item.message_id); }
+                                            right_clicked => { menu-open = true; context-menu.show(); }
                                         }
                                     }
                                     VerticalLayout {
@@ -809,6 +901,7 @@ export component ConversationView inherits Rectangle {
                                         height: 28px;
                                         icon-size: 24px;
                                         clicked => { download_requested(item.message_id); }
+                                        right_clicked => { menu-open = true; context-menu.show(); }
                                     }
                                 }
 
@@ -901,6 +994,13 @@ export component ConversationView inherits Rectangle {
                                     TouchArea {
                                         width: 100%;
                                         height: 100%;
+                                        pointer-event(pe) => {
+                                            if (pe.kind == PointerEventKind.down
+                                                && pe.button == PointerEventButton.right) {
+                                                menu-open = true;
+                                                context-menu.show();
+                                            }
+                                        }
                                         clicked => {
                                             if (item.photo_file_id != 0) {
                                                 image_clicked(item.message_id, item.photo_file_id);
@@ -909,11 +1009,114 @@ export component ConversationView inherits Rectangle {
                                             }
                                         }
                                     }
+
+                                    if item.text == "": Rectangle {
+                                        width: image_meta.preferred-width + 8px;
+                                        height: 16px;
+                                        x: parent.width - self.width - 4px;
+                                        y: parent.height - self.height - 4px;
+                                        border-radius: 8px;
+                                        background: #99000000;
+                                        image_meta := HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 4px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: item.time_label;
+                                                color: #ffffff;
+                                                font-size: 8px;
+                                                vertical-alignment: center;
+                                            }
+                                            if item.is_outgoing: Text {
+                                                text: item.is_read ? "\u{2713}\u{2713}" : "\u{2713}";
+                                                color: #ffffff;
+                                                font-size: 10px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
                                 }
 
-                                if item.text != "" && !item.is_voice && !item.is_video_note && !item.is_document && !item.is_audio: Text {
+                                // Media captions get their own compact plate; the image does
+                                // not inherit a bubble.
+                                if parent.plain-media && item.text != "": HorizontalLayout {
+                                    width: 100%;
+                                    alignment: item.is_outgoing ? end : start;
+                                    caption_plate := Rectangle {
+                                        width: min(parent.width, max(90px, caption_text.preferred-width + 12px));
+                                        height: caption_text.preferred-height + 14px;
+                                        border-radius: 10px;
+                                        background: item.is_outgoing ? Theme.bubble-out : Theme.bubble-in;
+                                        clip: true;
+                                        VerticalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            padding-top: 2px;
+                                            padding-bottom: 2px;
+                                            spacing: 0px;
+                                            caption_text := Text {
+                                                text: item.text;
+                                                font-family: "Mortal Sans Emoji";
+                                                font-size: 13px;
+                                                color: item.is_outgoing ? Theme.bubble-out-text : Theme.bubble-in-text;
+                                                width: 100%;
+                                                wrap: word-wrap;
+                                            }
+                                            HorizontalLayout {
+                                                height: 10px;
+                                                alignment: end;
+                                                spacing: 3px;
+                                                if item.views_label != "": Text {
+                                                    text: item.views_label;
+                                                    color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
+                                                    font-size: 8px;
+                                                }
+                                                Text {
+                                                    text: item.time_label;
+                                                    color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
+                                                    font-size: 8px;
+                                                }
+                                                if item.is_outgoing: Text {
+                                                    text: item.sending == "pending" ? "\u{2026}" : (item.sending == "failed" ? "!" : (item.is_read ? "\u{2713}\u{2713}" : "\u{2713}"));
+                                                    color: item.sending == "failed" ? Theme.danger : (item.is_read ? Theme.bubble-out-read : Theme.bubble-out-muted);
+                                                    font-size: 10px;
+                                                    font-weight: 700;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if item.is_big_emoji: HorizontalLayout {
+                                    width: 100%;
+                                    spacing: 2px;
+                                    alignment: item.is_outgoing ? end : start;
+                                    if item.big_emoji_count >= 1: Image {
+                                        width: item.big_emoji_size * 1px;
+                                        height: item.big_emoji_size * 1px;
+                                        source: item.big_emoji_0;
+                                        image-fit: contain;
+                                    }
+                                    if item.big_emoji_count >= 2: Image {
+                                        width: item.big_emoji_size * 1px;
+                                        height: item.big_emoji_size * 1px;
+                                        source: item.big_emoji_1;
+                                        image-fit: contain;
+                                    }
+                                    if item.big_emoji_count >= 3: Image {
+                                        width: item.big_emoji_size * 1px;
+                                        height: item.big_emoji_size * 1px;
+                                        source: item.big_emoji_2;
+                                        image-fit: contain;
+                                    }
+                                }
+
+                                if item.text != "" && !item.is_big_emoji && !parent.plain-media && !item.is_voice && !item.is_video_note && !item.is_document && !item.is_audio: Text {
                                     text: item.text;
                                     color: item.is_outgoing ? Theme.bubble-out-text : Theme.bubble-in-text;
+                                    // Apple Color Emoji is the Telegram static set; Latin text
+                                    // falls back to the UI font automatically.
+                                    font-family: "Mortal Sans Emoji";
                                     font-size: 14px;
                                     width: 100%;
                                     wrap: word-wrap;
@@ -942,20 +1145,20 @@ export component ConversationView inherits Rectangle {
                                     }
                                 }
 
-                                if !item.is_video_note: HorizontalLayout {
-                                    alignment: end;
+                                if !item.is_video_note && !parent.plain-media: HorizontalLayout {
+                                    alignment: item.is_big_emoji && !item.is_outgoing ? start : end;
                                     spacing: 4px;
                                     width: 100%;
                                     if item.views_label != "": Text {
                                         text: item.views_label;
                                         color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
-                                        font-size: 9px;
+                                        font-size: 10px;
                                         overflow: elide;
                                     }
                                     Text {
                                         text: item.time_label;
                                         color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
-                                        font-size: 9px;
+                                        font-size: 10px;
                                         overflow: elide;
                                     }
                                     if item.is_outgoing: Text {
@@ -973,7 +1176,7 @@ export component ConversationView inherits Rectangle {
                 }
             }
 
-            // Visible custom scrollbar (Slint's ScrollView scrollbar is hidden by the style).
+            // Visible custom scrollbar (the standard ListView scrollbar is hidden by the style).
             if list.content-height > list.visible-height: Rectangle {
                 width: 5px;
                 height: max(26px, list.visible-height * list.visible-height / list.content-height);
@@ -1063,28 +1266,98 @@ export component ConversationView inherits Rectangle {
                 // colors, a visible frame and scrolls internally for long drafts.
                 Rectangle {
                     horizontal-stretch: 1;
+                    min-width: 0px;
                     height: 64px;
                     border-radius: 10px;
                     background: Theme.bg;
                     border-width: 1px;
                     border-color: Theme.divider;
                     clip: true;
+                    property <length> composer-scroll: 0px;
+                    property <int> focus-request: root.focus_token;
+                    property <int> caret-request: root.composer_caret_request;
+                    // Hidden Text measures the wrapped draft at the same width/font. This is
+                    // Slint's own text layout, used only to give TextInput its full content
+                    // height; the composer clips it and scrolls the cursor into view.
+                    composer_measure := Text {
+                        x: 8px;
+                        y: -10000px;
+                        width: parent.width - 16px;
+                        text: draft_text;
+                        font-family: "Mortal Sans Emoji";
+                        font-size: 14px;
+                        wrap: word-wrap;
+                        opacity: 0;
+                    }
+                    // Wheel events rejected by TextInput bubble to this background touch area.
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        pointer-event(pe) => {
+                            if (pe.kind == PointerEventKind.down
+                                && pe.button == PointerEventButton.right) {
+                                root.composer_check_clipboard();
+                                composer_menu.show();
+                            } else if (pe.kind == PointerEventKind.down
+                                && pe.button == PointerEventButton.left) {
+                                // Clicks in the 6px/8px padding around TextInput still
+                                // belong to the message field.
+                                composer_input.focus();
+                            }
+                        }
+                        scroll-event(event) => {
+                            let max-scroll = max(0px, composer_input.height - (parent.height - 12px));
+                            parent.composer-scroll = min(
+                                max-scroll,
+                                max(0px, parent.composer-scroll - event.delta-y),
+                            );
+                            accept
+                        }
+                    }
 
-                    // TextInput directly (no ScrollView): the scroll wrapper was swallowing
-                    // clicks, so the field never received focus. Explicit height gives it a
-                    // real hit area.
                     composer_input := TextInput {
                         x: 8px;
-                        y: 6px;
+                        y: 6px - parent.composer-scroll;
                         width: parent.width - 16px;
-                        height: parent.height - 12px;
+                        height: max(parent.height - 12px, composer_measure.preferred-height + 2px);
                         wrap: word-wrap;
                         single-line: false;
                         color: Theme.text;
+                        font-family: "Mortal Sans Emoji";
                         font-size: 14px;
                         selection-background-color: Theme.accent;
                         text <=> draft_text;
+                        cursor-position-changed(pos) => {
+                            let visible = parent.height - 12px;
+                            if (pos.y - parent.composer-scroll < 0px) {
+                                parent.composer-scroll = max(0px, pos.y);
+                            } else if (pos.y - parent.composer-scroll > visible - 20px) {
+                                parent.composer-scroll = pos.y - visible + 20px;
+                            }
+                        }
                         key-pressed(event) => {
+                            if (event.modifiers.control || event.modifiers.meta) {
+                                if (event.text == "v" || event.text == "V" || event.text == "\u{0016}") {
+                                    composer_paste();
+                                    composer_paste_text(
+                                        composer_input.cursor-position-byte-offset,
+                                        composer_input.anchor-position-byte-offset,
+                                    );
+                                    return accept;
+                                }
+                                if (event.text == "c" || event.text == "C" || event.text == "\u{0003}") {
+                                    composer_input.copy();
+                                    return accept;
+                                }
+                                if (event.text == "x" || event.text == "X" || event.text == "\u{0018}") {
+                                    composer_input.cut();
+                                    return accept;
+                                }
+                                if (event.text == "a" || event.text == "A" || event.text == "\u{0001}") {
+                                    composer_input.select-all();
+                                    return accept;
+                                }
+                            }
                             if (event.text == "\u{000a}" && !event.modifiers.shift) {
                                 send_clicked();
                                 // Consume Enter so it does not insert a newline.
@@ -1103,12 +1376,82 @@ export component ConversationView inherits Rectangle {
                         color: Theme.text-muted;
                         font-size: 14px;
                     }
+
+                    composer_menu := PopupWindow {
+                        x: 8px;
+                        y: -138px;
+                        width: 170px;
+                        height: 138px;
+                        Rectangle {
+                            border-radius: 10px;
+                            background: Theme.sidebar;
+                            border-width: 1px;
+                            border-color: Theme.divider;
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 4px;
+                                AppButton {
+                                    text: "Cut";
+                                    compact: true;
+                                    enabled: composer_input.has-selection;
+                                    clicked => {
+                                        composer_input.cut();
+                                        composer_menu.close();
+                                        composer_input.focus();
+                                    }
+                                }
+                                AppButton {
+                                    text: "Copy";
+                                    compact: true;
+                                    enabled: composer_input.has-selection;
+                                    clicked => {
+                                        composer_input.copy();
+                                        composer_menu.close();
+                                        composer_input.focus();
+                                    }
+                                }
+                                AppButton {
+                                    text: "Paste";
+                                    compact: true;
+                                    enabled: root.composer_clipboard_has_text;
+                                    clicked => {
+                                        composer_paste_text(
+                                            composer_input.cursor-position-byte-offset,
+                                            composer_input.anchor-position-byte-offset,
+                                        );
+                                        composer_menu.close();
+                                        composer_input.focus();
+                                    }
+                                }
+                                AppButton {
+                                    text: "Select All";
+                                    compact: true;
+                                    enabled: draft_text != "";
+                                    clicked => {
+                                        composer_input.select-all();
+                                        composer_menu.close();
+                                        composer_input.focus();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    init => { composer_input.focus(); }
+                    changed focus-request => { composer_input.focus(); }
+                    changed caret-request => {
+                        if (caret-request >= 0) {
+                            composer_input.set-selection-offsets(caret-request, caret-request);
+                            composer_input.focus();
+                            root.composer_caret_request = -1;
+                        }
+                    }
                 }
                 IconButton {
                     icon: "send";
                     primary: true;
                     width: 42px;
-                    clicked => { send_clicked(); }
+                    clicked => { send_clicked(); root.focus_token += 1; }
                 }
             }
         }

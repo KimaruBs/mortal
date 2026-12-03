@@ -35,6 +35,7 @@ export component ArchiveView inherits Rectangle {
                 spacing: 8px;
                 AppButton { text: "<"; width: 32px; clicked => { closed(); } }
                 Text { text: "Deleted messages"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                Text { text: items.length + " saved"; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
                 AppButton { text: "Refresh"; clicked => { refresh(); } }
             }
         }

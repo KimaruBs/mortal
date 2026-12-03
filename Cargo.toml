@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 # UI
-slint = { version = "1.7", features = ["unstable-winit-030", "unstable-fontique-012"] }
+slint = { version = "1.7", features = ["unstable-winit-030", "unstable-fontique-012", "image-default-formats"] }
 
 # Async runtime: one small worker pool for TDLib polling + disk/image work,
 # NOT a thread-per-task soup (see core/app.rs for why).

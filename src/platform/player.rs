@@ -681,12 +681,17 @@ fn poll(engine: &mut Engine) {
 
     let eof = get_flag(engine.mpv, "eof-reached").unwrap_or(false);
     if eof {
+        let was_eof = s.eof;
         engine.playing = false;
         s.eof = true;
         s.playing = false;
         if engine.duration > 0.0 {
             s.pos_base = engine.duration;
             s.pos_at = Some(now);
+        }
+        if !was_eof {
+            // Stop exactly on the final frame; the UI clock must show duration/duration.
+            set_flag(engine.mpv, "pause", true);
         }
     } else {
         s.eof = false;
@@ -1104,6 +1109,7 @@ enum InlineCmd {
         volume: i32,
     },
     Toggle,
+    Pause,
     Seek(f64),
     SetVolume(i32),
     Stop,
@@ -1284,6 +1290,12 @@ fn inline_handle(engine: &mut InlineEngine, cmd: InlineCmd) {
             }
             let mut s = lock_inline();
             s.playing = !paused;
+            s.position = get_double(engine.mpv, "time-pos").unwrap_or(s.position);
+        }
+        InlineCmd::Pause => {
+            set_flag(engine.mpv, "pause", true);
+            let mut s = lock_inline();
+            s.playing = false;
             s.position = get_double(engine.mpv, "time-pos").unwrap_or(s.position);
         }
         InlineCmd::Seek(seconds) => inline_seek_to(engine, seconds),
@@ -1587,6 +1599,10 @@ pub fn inline_toggle() {
     inline_send(InlineCmd::Toggle);
 }
 
+pub fn inline_pause() {
+    inline_send(InlineCmd::Pause);
+}
+
 pub fn inline_seek_fraction(fraction: f32) {
     let fraction = fraction.clamp(0.0, 1.0) as f64;
     let duration = lock_inline().duration;
@@ -1611,8 +1627,8 @@ pub fn inline_active_message() -> Option<(i64, i64)> {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use linux::{
-    close, inline_active_message, inline_seek_fraction, inline_start, inline_stop, inline_toggle,
-    open, seek_commit, seek_preview, set_volume, toggle,
+    close, inline_active_message, inline_pause, inline_seek_fraction, inline_start, inline_stop,
+    inline_toggle, open, seek_commit, seek_preview, set_volume, toggle,
 };
 
 // -------------------------------------------------------------------------------------------
@@ -1626,6 +1642,9 @@ pub fn open(_window: &AppWindow, path: &str, _title: &str, _kind: &str) {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn toggle(_window: &AppWindow) {}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn inline_pause() {}
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn seek_preview(_window: &AppWindow, _seconds: f32) {}
