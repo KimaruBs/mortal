@@ -1,7 +1,7 @@
 # Mortal 0.9.19
 
 Native Telegram client built with Rust, Slint, TDLib and libmpv. Single binary,
-no Electron or web runtime.
+no Electron or web runtime. Licensed under GPL-3.0-only.
 
 ## Assets
 

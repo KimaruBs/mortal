@@ -35,10 +35,6 @@ Prebuilt archives are attached to GitHub Releases.
 ## Data
 
 `~/.local/share/Mortal` on Linux, `%APPDATA%\Mortal` on Windows.
-On first launch, an existing data directory from the previous app name is migrated
-automatically, including the TDLib session, SQLite archive and caches, so no re-login
-is required.
-
 ## License
 
-MIT.
+GPL-3.0-only. See [LICENSE](LICENSE).

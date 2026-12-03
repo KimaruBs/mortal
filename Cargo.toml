@@ -2,6 +2,7 @@
 name = "mortal"
 version = "0.9.19"
 edition = "2021"
+license = "GPL-3.0-only"
 description = "Mortal: a lightweight native Telegram client (Rust + Slint + TDLib)"
 
 [[bin]]
@@ -10,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 # UI
-slint = { version = "1.7", features = ["unstable-winit-030"] }
+slint = { version = "1.7", features = ["unstable-winit-030", "unstable-fontique-012"] }
 
 # Async runtime: one small worker pool for TDLib polling + disk/image work,
 # NOT a thread-per-task soup (see core/app.rs for why).
