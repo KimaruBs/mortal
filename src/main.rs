@@ -1,0 +1,3828 @@
+﻿// Window-mode on Windows release builds: no console window behind the GUI. Debug builds keep
+// the console so `log`/`env_logger` output and panics are visible while developing.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cache;
+mod core;
+mod platform;
+mod storage;
+mod telegram;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+use crate::cache::images::DecodedImage;
+use crate::core::{App, CoreEvent, UiCommand};
+use crate::telegram::{AuthStep, MediaKind};
+
+slint::include_modules!();
+
+thread_local! {
+    /// Sharp previews already delivered to the UI. TDLib's fresh `getMessage` and page
+    /// rebuilds only carry the 20px minithumbnail, so this cache keeps the painted image
+    /// stable across reactions, edits, jumps and prefetch rewrites.
+    static MESSAGE_PHOTOS: RefCell<HashMap<(i64, i64), DecodedImage>> =
+        RefCell::new(HashMap::new());
+    static MEDIA_LOADS: RefCell<HashSet<(i64, i64)>> = RefCell::new(HashSet::new());
+}
+
+fn cached_message_photo(chat_id: i64, message_id: i64) -> Option<DecodedImage> {
+    MESSAGE_PHOTOS.with(|cache| cache.borrow().get(&(chat_id, message_id)).cloned())
+}
+
+fn remember_message_photo(chat_id: i64, message_id: i64, image: &DecodedImage) {
+    MESSAGE_PHOTOS.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert((chat_id, message_id), image.clone());
+    });
+}
+
+fn is_media_loading(chat_id: i64, message_id: i64) -> bool {
+    MEDIA_LOADS.with(|set| set.borrow().contains(&(chat_id, message_id)))
+}
+
+fn set_media_loading_memory(chat_id: i64, message_id: i64, loading: bool) {
+    MEDIA_LOADS.with(|set| {
+        if loading {
+            set.borrow_mut().insert((chat_id, message_id));
+        } else {
+            set.borrow_mut().remove(&(chat_id, message_id));
+        }
+    });
+}
+
+fn clear_message_photos() {
+    MESSAGE_PHOTOS.with(|cache| cache.borrow_mut().clear());
+    MEDIA_LOADS.with(|set| set.borrow_mut().clear());
+}
+
+fn waveform_model(values: Vec<i32>) -> ModelRc<i32> {
+    ModelRc::from(std::rc::Rc::new(VecModel::from(values)))
+}
+
+/// UI-agnostic chat row data. Kept separate from Slint's `ChatItem` so the state can live in a
+/// `Send`/`Sync` container (the event pump crosses from the Tokio thread to the UI thread).
+#[derive(Clone)]
+struct ChatRow {
+    chat_id: i64,
+    title: String,
+    preview: String,
+    unread_count: i32,
+    initial: String,
+    time_label: String,
+    last_message_date: i64,
+    is_muted: bool,
+    is_pinned: bool,
+    last_read_outbox: i64,
+    can_send: bool,
+    can_send_media: bool,
+    is_channel: bool,
+    avatar: Option<DecodedImage>,
+    avatar_file_id: Option<i32>,
+}
+
+#[derive(Default)]
+struct ChatListState {
+    all: Vec<ChatRow>,
+    filter: String,
+    hide_muted: bool,
+    search_results: Option<Vec<ChatRow>>,
+}
+
+type SharedChats = Arc<Mutex<ChatListState>>;
+
+/// Older versions cached images by TDLib file id. Those ids can be reused for another chat
+/// or message after TDLib rebuilds its local file database, so such files are worse than no
+/// cache at all. New files are owner-keyed (`chat_<id>.png`, `<chat>_<message>.png`).
+fn clear_legacy_image_caches() {
+    for dir in [
+        platform::files::avatar_cache_dir(),
+        platform::files::thumb_cache_dir(),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_new_avatar = dir.ends_with("avatars") && name.starts_with("chat_");
+            let is_new_thumb = dir.ends_with("thumbs") && name.contains('_');
+            if !is_new_avatar && !is_new_thumb {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+
+        let dir = platform::files::log_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("crash.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(file, "=== panic (unix {ts}) ===\n{info}\n");
+        }
+    }));
+}
+
+fn main() {
+    install_panic_hook();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let runtime: &'static tokio::runtime::Runtime = Box::leak(Box::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build the Tokio runtime"),
+    ));
+
+    let _ = RUNTIME.set(runtime.handle().clone());
+
+    // Must happen before the core opens TDLib or the SQLite archive.
+    platform::files::migrate_legacy_data_dir();
+
+    let app_core = core::App::spawn(runtime);
+
+    // Stable WM_CLASS / Wayland app-id used by mortal.desktop's StartupWMClass.
+    let _ = slint::set_xdg_app_id("mortal");
+    let window = AppWindow::new().expect("failed to construct the Slint window");
+    install_window_icon(&window);
+    window.set_app_version(env!("CARGO_PKG_VERSION").into());
+    window.set_data_folder(platform::files::app_data_dir().to_string_lossy().into_owned().into());
+
+    #[cfg(target_os = "windows")]
+    {
+        platform::tray::install(0);
+    }
+
+    if let Ok(path) = std::env::var("TG_TEST_PLAYER") {
+        let kind = std::env::var("TG_TEST_PLAYER_KIND").unwrap_or_else(|_| "video".to_string());
+        crate::platform::player::open(&window, &path, "Test video", &kind);
+        install_player_test_driver(&window);
+    }
+
+    clear_legacy_image_caches();
+    platform::files::prune_cache_dir(&platform::files::avatar_cache_dir(), 64 * 1024 * 1024);
+    platform::files::prune_cache_dir(&platform::files::thumb_cache_dir(), 128 * 1024 * 1024);
+
+    // TDLib's file cache is separate from our DB. Cap the big buckets so downloaded videos
+    // don't quietly take several GB; opening an evicted file makes TDLib fetch it again.
+    let td_files = platform::files::tdlib_files_dir();
+    platform::files::prune_cache_dir(&td_files.join("videos"), 800 * 1024 * 1024);
+    platform::files::prune_cache_dir(&td_files.join("photos"), 512 * 1024 * 1024);
+    platform::files::prune_cache_dir(&td_files.join("documents"), 256 * 1024 * 1024);
+    platform::files::prune_cache_dir(&td_files.join("animations"), 128 * 1024 * 1024);
+    platform::files::prune_cache_dir(&td_files.join("music"), 128 * 1024 * 1024);
+    platform::files::prune_cache_dir(&td_files.join("voice"), 64 * 1024 * 1024);
+
+    let chats_state: SharedChats = Arc::new(Mutex::new(ChatListState::default()));
+
+    if std::env::var("TG_OPEN_SETTINGS").is_ok() {
+        window.set_showing_settings(true);
+    }
+
+    wire_callbacks(&window, app_core.clone(), chats_state.clone());
+    if std::env::var_os("TG_TEST_WRAPPERS").is_some() {
+        install_wrapper_preview(&window);
+    }
+    if let Ok(path) = std::env::var("TG_TEST_INLINE") {
+        let kind = std::env::var("TG_TEST_INLINE_KIND").unwrap_or_else(|_| "audio".to_string());
+        install_inline_preview(&window, &path, &kind);
+    }
+    if std::env::var("TG_OPEN_ARCHIVE").is_ok() {
+        window.invoke_open_archive();
+    }
+    spawn_event_pump(&window, app_core, runtime, chats_state);
+
+    window.run().expect("Slint event loop exited with an error");
+
+    #[cfg(target_os = "windows")]
+    platform::tray::remove();
+}
+
+/// Test-only automation for the in-window player (used by the headless/X11 smoke tests where
+/// synthetic pointer input is unavailable under a Wayland session).
+///
+/// `TG_TEST_PLAYER_ACTIONS` is a comma-separated list of `millis:action[:value]`, where action
+/// is `seek` (exact commit, seconds), `seek_preview` (fast keyframe preview, seconds), `toggle`,
+/// `volume` (0-100) or `close`. The actions invoke the same Slint callbacks the player controls
+/// use, after the media opened via `TG_TEST_PLAYER`.
+fn install_player_test_driver(window: &AppWindow) {
+    let Ok(script) = std::env::var("TG_TEST_PLAYER_ACTIONS") else { return };
+    let mut actions: Vec<(u64, String, f32)> = Vec::new();
+    for item in script.split(',') {
+        let mut parts = item.trim().split(':');
+        let Some(at) = parts.next().and_then(|v| v.parse::<u64>().ok()) else { continue };
+        let Some(action) = parts.next() else { continue };
+        let value = parts.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        actions.push((at, action.to_string(), value));
+    }
+    if actions.is_empty() {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let weak = window.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(25), move || {
+        let Some(window) = weak.upgrade() else { return };
+        let elapsed = start.elapsed().as_millis() as u64;
+        loop {
+            let Some((at, _, _)) = actions.first() else { break };
+            if *at > elapsed {
+                break;
+            }
+            let (_, action, value) = actions.remove(0);
+            match action.as_str() {
+                "seek" => window.invoke_player_seek_commit(value),
+                "seek_preview" => window.invoke_player_seek(value),
+                "toggle" => window.invoke_player_toggle(),
+                "volume" => window.invoke_player_volume_changed(value as i32),
+                "close" => window.invoke_player_close(),
+                other => log::warn!("unknown player test action: {other}"),
+            }
+        }
+    });
+    // The timer must stay alive for the lifetime of the test; leaking one timer is harmless
+    // because this hook only runs when the explicit environment variable is present.
+    std::mem::forget(timer);
+}
+
+/// Test-only conversation used to eyeball service/voice/video-note/document wrappers without
+/// depending on which media happens to be in the account's history.
+fn install_wrapper_preview(window: &AppWindow) {
+    fn base(id: i64) -> MessageItem {
+        MessageItem {
+            message_id: id.to_string().into(),
+            sender_name: "Alice".into(),
+            text: slint::SharedString::default(),
+            text_columns: 20,
+            is_outgoing: id % 2 == 0,
+            time_label: "12:00".into(),
+            is_read: true,
+            sending: slint::SharedString::default(),
+            views_label: slint::SharedString::default(),
+            reply_sender: slint::SharedString::default(),
+            reply_preview: slint::SharedString::default(),
+            reply_to_message_id: slint::SharedString::default(),
+            has_photo: false,
+            photo: slint::Image::default(),
+            photo_aspect: 0.0,
+            photo_file_id: 0,
+            media_file_id: 0,
+            media_kind: slint::SharedString::default(),
+            file_name: slint::SharedString::default(),
+            media_size_label: slint::SharedString::default(),
+            media_progress: 0.0,
+            media_progress_label: slint::SharedString::default(),
+            media_cached: false,
+            local_path: slint::SharedString::default(),
+            is_service: false,
+            service_text: slint::SharedString::default(),
+            is_voice: false,
+            is_video_note: false,
+            is_audio: false,
+            is_document: false,
+            media_duration_label: slint::SharedString::default(),
+            waveform: waveform_model(Vec::new()),
+            inline_active: false,
+            inline_playing: false,
+            inline_progress: 0.0,
+            inline_time_label: slint::SharedString::default(),
+            inline_frame: slint::Image::default(),
+            inline_has_frame: false,
+            media_loading: false,
+            reactions_label: slint::SharedString::default(),
+            chosen_reaction: slint::SharedString::default(),
+            is_deleted: false,
+            date_key: "2026-12-02".into(),
+            date_label: "Today".into(),
+            show_date: false,
+            photo_loading: false,
+            row_height: 60,
+            row_y: 0,
+            reveal: true,
+        }
+    }
+    let preview = slint::Image::load_from_path(std::path::Path::new("dist-linux/mortal.png")).ok();
+
+    let mut items = Vec::new();
+    let mut service = base(1);
+    service.is_service = true;
+    service.service_text = "Alice pinned a message".into();
+    service.show_date = true;
+    items.push(service);
+
+    let mut voice = base(2);
+    voice.is_outgoing = false;
+    voice.is_voice = true;
+    voice.media_file_id = 42;
+    voice.media_kind = "voice".into();
+    voice.media_duration_label = "0:10".into();
+    voice.waveform = waveform_model(crate::telegram::messages::fallback_waveform(
+        2,
+        crate::telegram::messages::voice_waveform_bars(10),
+    ));
+    items.push(voice);
+
+    let mut voice_idle = base(8);
+    voice_idle.is_outgoing = false;
+    voice_idle.is_voice = true;
+    voice_idle.media_file_id = 48;
+    voice_idle.media_kind = "voice".into();
+    voice_idle.media_duration_label = "0:02".into();
+    voice_idle.waveform = waveform_model(crate::telegram::messages::fallback_waveform(
+        8,
+        crate::telegram::messages::voice_waveform_bars(2),
+    ));
+    items.push(voice_idle);
+
+    let mut voice_idle2 = base(9);
+    voice_idle2.is_outgoing = true;
+    voice_idle2.is_voice = true;
+    voice_idle2.media_file_id = 49;
+    voice_idle2.media_kind = "voice".into();
+    voice_idle2.media_duration_label = "0:12".into();
+    voice_idle2.waveform = waveform_model(crate::telegram::messages::fallback_waveform(
+        9,
+        crate::telegram::messages::voice_waveform_bars(12),
+    ));
+    items.push(voice_idle2);
+
+    let mut note = base(3);
+    note.is_outgoing = false;
+    note.is_video_note = true;
+    note.has_photo = preview.is_some();
+    note.photo = preview.clone().unwrap_or_default();
+    note.photo_aspect = 1.0;
+    note.media_file_id = 43;
+    note.media_kind = "video_note".into();
+    note.media_duration_label = "0:12".into();
+    items.push(note);
+
+    let mut document = base(4);
+    document.is_document = true;
+    document.file_name = "quarterly-report.pdf".into();
+    document.media_size_label = "2.4 MB".into();
+    document.media_file_id = 44;
+    document.media_kind = "document".into();
+    items.push(document);
+
+    let mut audio = base(5);
+    audio.is_audio = true;
+    audio.text = "Midnight City - M83".into();
+    audio.media_file_id = 45;
+    audio.media_kind = "audio".into();
+    audio.media_duration_label = "3:21".into();
+    items.push(audio);
+
+    let mut text = base(6);
+    text.text = "Regular text message still renders normally.".into();
+    items.push(text);
+
+    let mut photo = base(7);
+    photo.has_photo = preview.is_some();
+    photo.photo = preview.unwrap_or_default();
+    photo.photo_aspect = 1.0;
+    photo.media_file_id = 46;
+    photo.media_kind = "photo".into();
+    photo.media_size_label = "2.4 MB".into();
+    photo.text = "Photo with caption".into();
+    items.push(photo);
+
+    if std::env::var_os("TG_TEST_WIDTHS").is_some() {
+        items.clear();
+        let long_out = concat!(
+            "This is a long outgoing message that must wrap inside the bubble without ",
+            "touching the window edge or running under the scrollbar. Here is a URL: ",
+            "https://example.com/a/very/long/path/that/keeps/going/without/spaces?parameter=abcdefghijklmnopqrstuvwxyz0123456789"
+        );
+        let mut outgoing = base(20);
+        outgoing.is_outgoing = true;
+        outgoing.text = long_out.into();
+        outgoing.text_columns = text_max_columns(long_out);
+        outgoing.time_label = "12:34".into();
+        items.push(outgoing);
+
+        let long_in = concat!(
+            "This is a long incoming message from Alice. It should wrap cleanly inside ",
+            "the bubble too, with the rounded corners and the scrollbar gutter visible. ",
+            "https://example.org/incoming/very/long/path/without/any/spaces/abcdefghijklmnopqrstuvwxyz"
+        );
+        let mut incoming = base(21);
+        incoming.is_outgoing = false;
+        incoming.sender_name = "Alice".into();
+        incoming.text = long_in.into();
+        incoming.text_columns = text_max_columns(long_in);
+        incoming.views_label = "1.2K views".into();
+        items.push(incoming);
+
+        let mut doc_short = base(22);
+        doc_short.is_outgoing = false;
+        doc_short.is_document = true;
+        doc_short.file_name = "a.pdf".into();
+        doc_short.media_size_label = "12 KB".into();
+        doc_short.media_file_id = 50;
+        doc_short.media_kind = "document".into();
+        items.push(doc_short);
+
+        let mut doc_long = base(23);
+        doc_long.is_outgoing = true;
+        doc_long.is_document = true;
+        doc_long.file_name = "annual-financial-report-2026-final-signed.pdf".into();
+        doc_long.media_size_label = "2.4 MB".into();
+        doc_long.media_file_id = 51;
+        doc_long.media_kind = "document".into();
+        items.push(doc_long);
+
+        let mut audio_short = base(24);
+        audio_short.is_outgoing = false;
+        audio_short.is_audio = true;
+        audio_short.text = "Song".into();
+        audio_short.media_duration_label = "0:30".into();
+        audio_short.media_file_id = 52;
+        audio_short.media_kind = "audio".into();
+        items.push(audio_short);
+
+        let mut audio_long = base(25);
+        audio_long.is_outgoing = true;
+        audio_long.is_audio = true;
+        audio_long.text = "This Is A Very Long Audio Track Title That Should Elide Nicely".into();
+        audio_long.media_duration_label = "3:21".into();
+        audio_long.media_file_id = 53;
+        audio_long.media_kind = "audio".into();
+        items.push(audio_long);
+
+        let mut voice_short = base(26);
+        voice_short.is_outgoing = false;
+        voice_short.is_voice = true;
+        voice_short.media_duration_label = "0:02".into();
+        voice_short.media_file_id = 54;
+        voice_short.media_kind = "voice".into();
+        voice_short.waveform = waveform_model(crate::telegram::messages::fallback_waveform(
+            26,
+            crate::telegram::messages::voice_waveform_bars(2),
+        ));
+        items.push(voice_short);
+
+        let mut voice_long = base(27);
+        voice_long.is_outgoing = true;
+        voice_long.is_voice = true;
+        voice_long.media_duration_label = "1:00".into();
+        voice_long.media_file_id = 55;
+        voice_long.media_kind = "voice".into();
+        voice_long.waveform = waveform_model(crate::telegram::messages::fallback_waveform(
+            27,
+            crate::telegram::messages::voice_waveform_bars(60),
+        ));
+        items.push(voice_long);
+    }
+
+    if std::env::var_os("TG_TEST_VOICE_ONLY").is_some() {
+        items.retain(|item| item.is_service || item.is_voice);
+    }
+    if std::env::var_os("TG_TEST_CACHED_ONLY").is_some() {
+        items.retain(|item| item.is_document || item.is_voice || item.is_audio);
+        for item in &mut items {
+            item.media_cached = true;
+            item.media_loading = false;
+            item.media_progress = 1.0;
+            item.media_progress_label = "Cached".into();
+            item.local_path = "/tmp/opencode/voice10.mp3".into();
+        }
+    }
+    let mut model = Vec::<MessageItem>::new();
+    for mut item in items {
+        item.row_height = message_item_height(&item);
+        if std::env::var_os("TG_TRACE_ROWS").is_some() {
+            log::warn!("row_estimate id={} height={}", item.message_id, item.row_height);
+        }
+        model.push(item);
+    }
+    layout_message_rows(&mut model);
+    window.set_screen(window.global::<Screens>().get_main());
+    // Numeric chat id so the same manual-download marker path used in production is exercised.
+    window.set_open_chat_id("1".into());
+    window.set_open_chat_title("Message wrappers".into());
+    window.set_open_chat_status("service / voice / video note / document / audio".into());
+    window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(model))));
+
+    if std::env::var_os("TG_TEST_FILEPROGRESS").is_some() {
+        if std::env::var_os("TG_TEST_MANUAL").is_some() {
+            set_message_media_loading(&window, 4, true);
+            set_message_media_loading(&window, 7, true);
+        }
+        let weak = window.as_weak();
+        let started = std::time::Instant::now();
+        let progress_timer = slint::Timer::default();
+        progress_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(250),
+            move || {
+                let Some(window) = weak.upgrade() else { return };
+                let elapsed = started.elapsed().as_millis();
+                let total = 2_400_000;
+                if elapsed < 2500 {
+                    apply_file_progress(&window, 44, 0, total, false, false, "");
+                    apply_file_progress(&window, 46, 0, total, false, false, "");
+                } else if elapsed < 6500 {
+                    apply_file_progress(&window, 44, total / 4, total, false, true, "");
+                    apply_file_progress(&window, 46, total / 4, total, false, true, "");
+                } else if elapsed < 10500 {
+                    apply_file_progress(&window, 44, total * 3 / 4, total, false, true, "");
+                    apply_file_progress(&window, 46, total * 3 / 4, total, false, true, "");
+                } else if elapsed < 14000 {
+                    apply_file_progress(
+                        &window,
+                        44,
+                        total,
+                        total,
+                        true,
+                        false,
+                        "/tmp/opencode/fake-report.pdf",
+                    );
+                    apply_file_progress(&window, 46, total, total, true, false, "/tmp/opencode/fake-photo.png");
+                }
+            },
+        );
+        std::mem::forget(progress_timer);
+    }
+
+    if let Ok(path) = std::env::var("TG_TEST_WRAPPER_PLAY") {
+        crate::platform::player::inline_start(&window, &path, 1, 2, "voice", "");
+    }
+
+    // The account may not be authorized in this test instance; keep the preview visible.
+    let weak = window.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(500),
+        move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_screen(window.global::<Screens>().get_main());
+                if window.get_open_chat_id().is_empty() {
+                    // Numeric chat id so the same manual-download marker path used in production is exercised.
+    window.set_open_chat_id("1".into());
+                }
+            }
+        },
+    );
+    std::mem::forget(timer);
+}
+
+/// Test-only one-message conversation that starts inline playback immediately.
+fn install_inline_preview(window: &AppWindow, path: &str, kind: &str) {
+    let mut item = MessageItem {
+        message_id: "1".into(),
+        sender_name: "Alice".into(),
+        text: if kind == "audio" { "Inline audio track".into() } else { slint::SharedString::default() },
+        text_columns: 20,
+        is_outgoing: false,
+        time_label: "12:00".into(),
+        is_read: true,
+        sending: slint::SharedString::default(),
+        views_label: slint::SharedString::default(),
+        reply_sender: slint::SharedString::default(),
+        reply_preview: slint::SharedString::default(),
+        reply_to_message_id: slint::SharedString::default(),
+        has_photo: false,
+        photo: slint::Image::default(),
+        photo_aspect: 0.0,
+        photo_file_id: 0,
+        media_file_id: 0,
+        media_kind: kind.into(),
+        file_name: slint::SharedString::default(),
+        media_size_label: slint::SharedString::default(),
+        media_progress: 0.0,
+        media_progress_label: slint::SharedString::default(),
+        media_cached: false,
+        local_path: slint::SharedString::default(),
+        is_service: false,
+        service_text: slint::SharedString::default(),
+        is_voice: kind == "voice",
+        is_video_note: kind == "video_note",
+        is_audio: kind == "audio",
+        is_document: false,
+        media_duration_label: "0:30".into(),
+        waveform: if kind == "voice" {
+            waveform_model(crate::telegram::messages::fallback_waveform(
+                1,
+                crate::telegram::messages::voice_waveform_bars(30),
+            ))
+        } else {
+            waveform_model(Vec::new())
+        },
+        inline_active: false,
+        inline_playing: false,
+        inline_progress: 0.0,
+        inline_time_label: slint::SharedString::default(),
+        inline_frame: slint::Image::default(),
+        inline_has_frame: false,
+        media_loading: std::env::var_os("TG_TEST_INLINE_LOADING").is_some(),
+        reactions_label: slint::SharedString::default(),
+        chosen_reaction: slint::SharedString::default(),
+        is_deleted: false,
+        date_key: "2026-12-02".into(),
+        date_label: "Today".into(),
+        show_date: true,
+        photo_loading: false,
+        row_height: if kind == "video_note" { 240 } else { 88 },
+        row_y: 0,
+        reveal: true,
+    };
+    item.row_height = message_item_height(&item);
+    let mut model = vec![item];
+    layout_message_rows(&mut model);
+
+    window.set_screen(window.global::<Screens>().get_main());
+    window.set_open_chat_id("1".into());
+    window.set_open_chat_title("Inline playback".into());
+    window.set_open_chat_status("voice / audio / video note".into());
+    window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(model))));
+
+    let weak = window.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(500),
+        move || {
+            if let Some(window) = weak.upgrade() {
+                window.set_screen(window.global::<Screens>().get_main());
+            }
+        },
+    );
+    std::mem::forget(timer);
+
+    crate::platform::player::inline_start(window, path, 1, 1, kind, "");
+}
+
+/// Taskbar/titlebar icon. The same PNG is embedded in the Windows exe as a resource, but
+/// setting it on the Slint window covers Linux and ensures the icon is live immediately.
+fn install_window_icon(window: &AppWindow) {
+    let bytes = include_bytes!("../assets/mortal.png");
+    let Ok(image) = image::load_from_memory(bytes) else { return };
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    // Set it through winit after the native window exists. The Slint Window.icon property is
+    // intentionally not bound: when it stays empty, the winit backend never overwrites this.
+    use slint::winit_030::WinitWindowAccessor;
+    let weak = window.as_weak();
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::SingleShot,
+        std::time::Duration::from_millis(500),
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let raw = raw.clone();
+            window.window().with_winit_window(move |native| {
+                if let Ok(icon) = slint::winit_030::winit::window::Icon::from_rgba(raw, width, height)
+                {
+                    native.set_window_icon(Some(icon));
+                }
+            });
+        },
+    );
+    std::mem::forget(timer);
+}
+
+fn apply_theme(window: &AppWindow, mode: i32) {
+    let theme = window.global::<Theme>();
+    theme.set_mode(mode);
+    window.set_theme_mode(mode);
+}
+
+fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
+    wire_row_measurement(window);
+
+    let weak = window.as_weak();
+    window.on_player_toggle(move || {
+        if let Some(window) = weak.upgrade() {
+            crate::platform::player::toggle(&window);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_player_seek(move |seconds: f32| {
+        if let Some(window) = weak.upgrade() {
+            crate::platform::player::seek_preview(&window, seconds);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_player_seek_commit(move |seconds: f32| {
+        if let Some(window) = weak.upgrade() {
+            crate::platform::player::seek_commit(&window, seconds);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_player_close(move || {
+        if let Some(window) = weak.upgrade() {
+            crate::platform::player::close(&window);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_player_volume_changed(move |volume: i32| {
+        if let Some(window) = weak.upgrade() {
+            crate::platform::player::set_volume(&window, volume);
+        }
+    });
+    let rt_app = app.clone();
+    let weak = window.as_weak();
+    window.on_submit_phone({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let phone = window.get_phone_input();
+            fire(&app, UiCommand::SubmitPhoneNumber(phone.to_string()));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_submit_code({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let code = window.get_code_input();
+            fire(&app, UiCommand::SubmitCode(code.to_string()));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_submit_password({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let password = window.get_password_input();
+            fire(&app, UiCommand::SubmitPassword(password.to_string()));
+        }
+    });
+
+    let weak = window.as_weak();
+    let search_chats = chats.clone();
+    window.on_chat_search_changed({
+        let app = rt_app.clone();
+        move |text: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let query = text.to_string();
+            {
+                let mut state = search_chats.lock().unwrap();
+                state.filter = query.clone();
+                if query.trim().is_empty() {
+                    state.search_results = None;
+                }
+            }
+            refresh_chat_model(&window, &search_chats);
+            if !query.trim().is_empty() {
+                fire(&app, UiCommand::SearchChats(query));
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_open_chat({
+        let app = rt_app.clone();
+        move |chat_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id_i64) = chat_id.parse::<i64>() else { return };
+
+            // Clicking/opening the already visible chat must not clear and reload history.
+            if window.get_open_chat_id().as_str() == chat_id.as_str()
+                && window.get_open_chat_messages().row_count() > 0
+                && !window.get_messages_loading()
+            {
+                return;
+            }
+
+            let selected = window.get_chats().iter().find(|c| c.chat_id == chat_id);
+
+            crate::platform::player::inline_stop();
+            window.set_open_chat_id(chat_id.clone());
+            window.set_open_chat_title(selected.as_ref().map(|c| c.title.clone()).unwrap_or_default());
+            window.set_open_chat_status("".into());
+            window.set_open_chat_pinned_id("".into());
+            window.set_open_chat_pinned_preview("".into());
+            window.set_open_chat_jump_index(-1);
+            window.set_open_chat_initial(selected.as_ref().map(|c| c.initial.clone()).unwrap_or_default());
+            window.set_open_chat_has_avatar(selected.as_ref().map(|c| c.has_avatar).unwrap_or(false));
+            window.set_open_chat_read_outbox(
+                selected.as_ref().map(|c| c.last_read_outbox.clone()).unwrap_or_default(),
+            );
+            window.set_open_chat_can_send(selected.as_ref().map(|c| c.can_send).unwrap_or(true));
+            window.set_open_chat_can_send_media(
+                selected.as_ref().map(|c| c.can_send_media).unwrap_or(true),
+            );
+            window.set_open_chat_is_channel(
+                selected.as_ref().map(|c| c.is_channel).unwrap_or(false),
+            );
+            window.set_open_chat_avatar(selected.map(|c| c.avatar).unwrap_or_default());
+            clear_message_photos();
+            window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::default())));
+            window.set_open_chat_preserve_scroll(0);
+            window.set_editing_message_id("".into());
+            window.set_reply_to_id("".into());
+            window.set_reply_preview("".into());
+            window.set_chat_search_visible(false);
+            window.set_chat_search_query("".into());
+            window.set_chat_search_loading(false);
+            window.set_forward_picker_visible(false);
+            window.set_messages_loading(true);
+            fire(&app, UiCommand::OpenChat(chat_id_i64));
+            fire(&app, UiCommand::RequestChatStatus(chat_id_i64));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_chat({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let chat_id = window.get_open_chat_id();
+            crate::platform::player::inline_stop();
+            window.set_open_chat_id("".into());
+            window.set_messages_loading(false);
+            window.set_editing_message_id("".into());
+            window.set_reply_to_id("".into());
+            window.set_reply_preview("".into());
+            window.set_chat_search_visible(false);
+            window.set_chat_search_query("".into());
+            window.set_chat_search_loading(false);
+            window.set_forward_picker_visible(false);
+            if let Ok(chat_id_i64) = chat_id.parse::<i64>() {
+                fire(&app, UiCommand::CloseChat(chat_id_i64));
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_load_newer_messages({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            fire(&app, UiCommand::LoadNewerMessages(chat_id));
+        }
+    });
+    let weak = window.as_weak();
+    window.on_load_older_messages({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let chat_id = window.get_open_chat_id();
+            if let Ok(chat_id_i64) = chat_id.parse::<i64>() {
+                fire(&app, UiCommand::LoadOlderMessages(chat_id_i64));
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_send_message({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let chat_id = window.get_open_chat_id();
+            let text = window.get_draft_text();
+            let editing = window.get_editing_message_id();
+            let reply_to = window.get_reply_to_id().parse::<i64>().ok();
+            if let (Ok(chat_id_i64), false) = (chat_id.parse::<i64>(), text.trim().is_empty()) {
+                if let Ok(message_id) = editing.parse::<i64>() {
+                    fire(
+                        &app,
+                        UiCommand::EditMessage {
+                            chat_id: chat_id_i64,
+                            message_id,
+                            text: text.to_string(),
+                        },
+                    );
+                    window.set_editing_message_id("".into());
+                } else {
+                    fire(
+                        &app,
+                        UiCommand::SendText {
+                            chat_id: chat_id_i64,
+                            text: text.to_string(),
+                            reply_to,
+                        },
+                    );
+                }
+                window.set_draft_text("".into());
+                window.set_reply_to_id("".into());
+                window.set_reply_preview("".into());
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_attach_clicked({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let file = rfd::FileDialog::new()
+                .add_filter("Media", &["jpg", "jpeg", "png", "webp", "gif", "mp4", "mov", "webm", "mkv"])
+                .add_filter("All files", &["*"])
+                .pick_file();
+            let Some(path) = file else { return };
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let kind = match ext.as_str() {
+                "gif" => MediaKind::Animation,
+                "jpg" | "jpeg" | "png" | "webp" => MediaKind::Photo,
+                "mp4" | "mov" | "webm" | "mkv" => MediaKind::Video,
+                _ => MediaKind::Document,
+            };
+            let reply_to = window.get_reply_to_id().parse::<i64>().ok();
+            fire(
+                &app,
+                UiCommand::SendMedia {
+                    chat_id,
+                    path: path.to_string_lossy().into_owned(),
+                    kind,
+                    reply_to,
+                },
+            );
+            window.set_reply_to_id("".into());
+            window.set_reply_preview("".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_pinned_clicked({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(message_id) = window.get_open_chat_pinned_id().parse::<i64>() else { return };
+            fire(&app, UiCommand::JumpToMessage { chat_id, message_id });
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_pinned_prev({
+        let app = rt_app.clone();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                navigate_pin(&window, &app, -1);
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_pinned_next({
+        let app = rt_app.clone();
+        move || {
+            if let Some(window) = weak.upgrade() {
+                navigate_pin(&window, &app, 1);
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_cancel_edit(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_editing_message_id("".into());
+            window.set_draft_text("".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_edit(move |message_id: slint::SharedString| {
+        let Some(window) = weak.upgrade() else { return };
+        let text = window
+            .get_open_chat_messages()
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .map(|m| m.text)
+            .unwrap_or_default();
+        window.set_draft_text(text);
+        window.set_editing_message_id(message_id);
+        window.set_reply_to_id("".into());
+        window.set_reply_preview("".into());
+    });
+
+    let weak = window.as_weak();
+    window.on_message_reply(move |message_id: slint::SharedString| {
+        let Some(window) = weak.upgrade() else { return };
+        let text = window
+            .get_open_chat_messages()
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .map(|m| m.text.to_string())
+            .unwrap_or_default();
+        let preview: String = if text.is_empty() {
+            "[media]".to_string()
+        } else {
+            text.chars().take(80).collect()
+        };
+        window.set_editing_message_id("".into());
+        window.set_reply_to_id(message_id);
+        window.set_reply_preview(preview.into());
+    });
+
+    let weak = window.as_weak();
+    window.on_message_jump({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let model = window.get_open_chat_messages();
+            let index = (0..model.row_count())
+                .find(|&i| model.row_data(i).map(|m| m.message_id == message_id).unwrap_or(false));
+            if let Some(index) = index {
+                window.set_open_chat_jump_index(index as i32);
+            } else if let (Ok(chat_id), Ok(message_id_i64)) = (
+                window.get_open_chat_id().parse::<i64>(),
+                message_id.parse::<i64>(),
+            ) {
+                fire(
+                    &app,
+                    UiCommand::JumpToMessage {
+                        chat_id,
+                        message_id: message_id_i64,
+                    },
+                );
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_search_changed({
+        let app = rt_app.clone();
+        move |query: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let needle = query.to_lowercase();
+            window.set_chat_search_query(query.clone());
+            window.set_chat_search_visible(true);
+            let model = window.get_open_chat_messages();
+            let results: Vec<MessageItem> = if needle.trim().is_empty() {
+                Vec::new()
+            } else {
+                (0..model.row_count())
+                    .filter_map(|i| model.row_data(i))
+                    .filter(|m| {
+                        m.text.to_lowercase().contains(&needle)
+                            || m.sender_name.to_lowercase().contains(&needle)
+                    })
+                    .collect()
+            };
+            window.set_chat_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(results))));
+            window.set_chat_search_loading(!needle.trim().is_empty());
+            if !needle.trim().is_empty() {
+                if let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() {
+                    fire(
+                        &app,
+                        UiCommand::SearchChatMessages {
+                            chat_id,
+                            query: query.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_search_result({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let model = window.get_open_chat_messages();
+            let index = (0..model.row_count())
+                .find(|&i| model.row_data(i).map(|m| m.message_id == message_id).unwrap_or(false));
+            if let Some(index) = index {
+                window.set_open_chat_jump_index(index as i32);
+            } else if let (Ok(chat_id), Ok(message_id_i64)) = (
+                window.get_open_chat_id().parse::<i64>(),
+                message_id.parse::<i64>(),
+            ) {
+                fire(
+                    &app,
+                    UiCommand::JumpToMessage {
+                        chat_id,
+                        message_id: message_id_i64,
+                    },
+                );
+            }
+            window.set_chat_search_visible(false);
+            window.set_chat_search_query("".into());
+            window.set_chat_search_loading(false);
+            window.set_chat_search_results(ModelRc::from(std::rc::Rc::new(VecModel::default())));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_message_search(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_chat_search_visible(false);
+            window.set_chat_search_query("".into());
+            window.set_chat_search_loading(false);
+            window.set_chat_search_results(ModelRc::from(std::rc::Rc::new(VecModel::default())));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_download({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+            let item = window
+                .get_open_chat_messages()
+                .iter()
+                .find(|m| m.message_id == message_id);
+            let Some(item) = item else { return };
+            if item.media_file_id == 0 {
+                return;
+            }
+            let file_name = if !item.file_name.is_empty() {
+                item.file_name.to_string()
+            } else {
+                let extension = match item.media_kind.as_str() {
+                    "photo" => "jpg",
+                    "video" | "video_note" | "animation" => "mp4",
+                    "voice" => "ogg",
+                    "audio" => "mp3",
+                    _ => "bin",
+                };
+                format!("telegram-{}.{}", item.media_file_id, extension)
+            };
+            let Some(dest) = rfd::FileDialog::new()
+                .set_file_name(&file_name)
+                .save_file()
+            else {
+                return;
+            };
+            fire(
+                &app,
+                UiCommand::DownloadMedia {
+                    chat_id,
+                    message_id: message_id_i64,
+                    file_id: item.media_file_id,
+                    file_name,
+                    dest: Some(dest.to_string_lossy().into_owned()),
+                },
+            );
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_forward({
+        let chats = chats.clone();
+        move |message_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let items: Vec<ChatItem> = chats
+                .lock()
+                .unwrap()
+                .all
+                .iter()
+                .map(row_to_item)
+                .collect();
+            window.set_forward_items(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+            window.set_forward_query("".into());
+            window.set_forward_message_id(message_id);
+            window.set_forward_picker_visible(true);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_forward_query_changed({
+        let app = rt_app.clone();
+        let chats = chats.clone();
+        move |query: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            window.set_forward_query(query.clone());
+            let needle = query.to_lowercase();
+            let items: Vec<ChatItem> = chats
+                .lock()
+                .unwrap()
+                .all
+                .iter()
+                .filter(|c| needle.trim().is_empty() || c.title.to_lowercase().contains(&needle))
+                .map(row_to_item)
+                .collect();
+            window.set_forward_items(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+            if needle.trim().len() >= 2 {
+                fire(&app, UiCommand::SearchForwardTargets(query.to_string()));
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_forward_target({
+        let app = rt_app.clone();
+        move |to_chat_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(from_chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(to_chat_id) = to_chat_id.parse::<i64>() else { return };
+            let Ok(message_id) = window.get_forward_message_id().parse::<i64>() else { return };
+            window.set_forward_picker_visible(false);
+            window.set_forward_message_id("".into());
+            fire(
+                &app,
+                UiCommand::ForwardMessage {
+                    from_chat_id,
+                    to_chat_id,
+                    message_id,
+                },
+            );
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_forward(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_forward_picker_visible(false);
+            window.set_forward_message_id("".into());
+            window.set_forward_query("".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_reaction({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString, emoji: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+            let chosen = window
+                .get_open_chat_messages()
+                .iter()
+                .find(|m| m.message_id == message_id)
+                .map(|m| m.chosen_reaction.to_string())
+                .unwrap_or_default();
+            let command = if chosen == emoji.to_string() {
+                UiCommand::RemoveReaction {
+                    chat_id,
+                    message_id: message_id_i64,
+                    emoji: emoji.to_string(),
+                }
+            } else {
+                UiCommand::AddReaction {
+                    chat_id,
+                    message_id: message_id_i64,
+                    emoji: emoji.to_string(),
+                }
+            };
+            fire(&app, command);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_dismiss_status(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_status_message("".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_cancel_reply(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_reply_to_id("".into());
+            window.set_reply_preview("".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_copy(move |message_id: slint::SharedString| {
+        let Some(window) = weak.upgrade() else { return };
+        let text = window
+            .get_open_chat_messages()
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .map(|m| m.text.to_string())
+            .unwrap_or_default();
+        if !text.is_empty() {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                let _ = clipboard.set_text(text);
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_message_delete({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(message_id) = message_id.parse::<i64>() else { return };
+            fire(&app, UiCommand::DeleteMessage { chat_id, message_id });
+            if window.get_editing_message_id().to_string() == message_id.to_string() {
+                window.set_editing_message_id("".into());
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_chat_visible_range({
+        let app = rt_app.clone();
+        move |start: i32, end: i32| {
+            let Some(window) = weak.upgrade() else { return };
+            let model = window.get_chats();
+            let mut ids = Vec::new();
+            for i in start.max(0)..=end {
+                if let Some(row) = model.row_data(i as usize) {
+                    if let Ok(id) = row.chat_id.parse::<i64>() {
+                        ids.push(id);
+                    }
+                }
+            }
+            if !ids.is_empty() {
+                fire(&app, UiCommand::LoadChatAvatars(ids));
+            }
+        }
+    });
+
+    window.on_load_more_chats({
+        let app = rt_app.clone();
+        move || {
+            fire(&app, UiCommand::LoadMoreChats);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_profile_tab_changed({
+        let app = rt_app.clone();
+        move |tab: i32| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            if tab == 0 {
+                return;
+            }
+            if tab == 5 {
+                let Ok(user_id) = window.get_profile_user_id().parse::<i64>() else { return };
+                window.set_profile_chat_loading(true);
+                fire(&app, UiCommand::RequestProfileChats { user_id });
+            } else {
+                window.set_profile_media_loading(true);
+                fire(&app, UiCommand::RequestProfileMedia { chat_id, tab });
+            }
+        }
+    });
+    let weak = window.as_weak();
+    window.on_profile_chat_clicked(move |chat_id: slint::SharedString| {
+        let Some(window) = weak.upgrade() else { return };
+        window.set_profile_visible(false);
+        window.invoke_open_chat(chat_id);
+    });
+
+    let weak = window.as_weak();
+    window.on_profile_pin_toggled({
+        let app = rt_app.clone();
+        move |pinned: bool| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            window.set_profile_is_pinned(pinned);
+            fire(&app, UiCommand::SetChatPinned { chat_id, pinned });
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_open_settings(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_showing_settings(true);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_settings(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_showing_settings(false);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_notifications_changed({
+        let app = rt_app.clone();
+        move |enabled: bool| {
+            if let Some(window) = weak.upgrade() {
+                window.set_notifications_enabled(enabled);
+            }
+            fire(&app, UiCommand::SetNotificationsEnabled(enabled));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_notification_sound_changed({
+        let app = rt_app.clone();
+        move |enabled: bool| {
+            if let Some(window) = weak.upgrade() {
+                window.set_notification_sound(enabled);
+            }
+            platform::notifications::set_sound_enabled(enabled);
+            fire(&app, UiCommand::SetNotificationSound(enabled));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_auto_download_media_changed({
+        let app = rt_app.clone();
+        move |enabled: bool| {
+            if let Some(window) = weak.upgrade() {
+                window.set_auto_download_media(enabled);
+            }
+            fire(&app, UiCommand::SetAutoDownloadMedia(enabled));
+        }
+    });
+
+    let weak = window.as_weak();
+    let hide_chats = chats.clone();
+    window.on_hide_muted_chats_changed({
+        let app = rt_app.clone();
+        move |hidden: bool| {
+            let Some(window) = weak.upgrade() else { return };
+            hide_chats.lock().unwrap().hide_muted = hidden;
+            refresh_chat_model(&window, &hide_chats);
+            fire(&app, UiCommand::SetHideMutedChats(hidden));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_archive_keep_forever_changed({
+        let app = rt_app.clone();
+        move |keep: bool| {
+            if let Some(window) = weak.upgrade() {
+                window.set_archive_keep_forever(keep);
+            }
+            fire(&app, UiCommand::SetArchiveKeepForever(keep));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_theme_changed({
+        let app = rt_app.clone();
+        move |mode: i32| {
+            if let Some(window) = weak.upgrade() {
+                apply_theme(&window, mode);
+            }
+            fire(&app, UiCommand::SetTheme(mode));
+        }
+    });
+
+    window.on_clear_cache({
+        let app = rt_app.clone();
+        move || {
+            let _ = std::fs::remove_dir_all(platform::files::avatar_cache_dir());
+            let _ = std::fs::remove_dir_all(platform::files::thumb_cache_dir());
+            let _ = platform::files::ensure_dirs_exist();
+            fire(&app, UiCommand::ClearCache);
+        }
+    });
+
+    window.on_open_data_folder(|| {
+        let dir = platform::files::app_data_dir();
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(dir).spawn();
+        }
+    });
+
+    window.on_log_out({
+        let app = rt_app.clone();
+        move || {
+            fire(&app, UiCommand::Shutdown);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_image_clicked({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString, file_id: i32| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+            let Some(item) = window
+                .get_open_chat_messages()
+                .iter()
+                .find(|m| m.message_id == message_id)
+            else {
+                return;
+            };
+            // A fully cached file opens instantly; no TDLib request is needed.
+            if !item.local_path.is_empty() && std::path::Path::new(item.local_path.as_str()).is_file() {
+                if let Ok(image) = slint::Image::load_from_path(std::path::Path::new(item.local_path.as_str())) {
+                    window.set_viewer_message_id(message_id.clone());
+                    window.set_viewer_image(image);
+                    window.set_viewer_loading(false);
+                    window.set_viewer_visible(true);
+                    return;
+                }
+            }
+            // Open the already-loaded preview immediately. If a full-size file exists, it is
+            // downloaded in the background and swaps into the open viewer when ready.
+            window.set_viewer_message_id(message_id.clone());
+            window.set_viewer_image(item.photo);
+            window.set_viewer_loading(file_id != 0);
+            window.set_viewer_visible(true);
+            if file_id != 0 {
+                fire(
+                    &app,
+                    UiCommand::RequestFullSizeImage {
+                        chat_id,
+                        message_id: message_id_i64,
+                        file_id,
+                    },
+                );
+            }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_media_clicked({
+        let app = rt_app.clone();
+        move |message_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+            let item = window
+                .get_open_chat_messages()
+                .iter()
+                .find(|m| m.message_id == message_id);
+            let Some(item) = item else { return };
+            if item.media_file_id == 0 {
+                // Deleted/archived media often has only the stored preview; still let the
+                // user open that preview instead of doing nothing.
+                if item.has_photo {
+                    window.set_viewer_message_id("".into());
+                    window.set_viewer_image(item.photo);
+                    window.set_viewer_loading(false);
+                    window.set_viewer_visible(true);
+                }
+                return;
+            }
+            let kind = item.media_kind.to_string();
+            if !item.local_path.is_empty() && std::path::Path::new(item.local_path.as_str()).is_file() {
+                set_message_media_loading(&window, message_id_i64, false);
+                match kind.as_str() {
+                    "document" => open_file_with_default_app(item.local_path.as_str()),
+                    "voice" | "audio" | "video_note" => crate::platform::player::inline_start(
+                        &window,
+                        item.local_path.as_str(),
+                        chat_id,
+                        message_id_i64,
+                        &kind,
+                        "",
+                    ),
+                    _ => crate::platform::player::open(
+                        &window,
+                        item.local_path.as_str(),
+                        "",
+                        &kind,
+                    ),
+                }
+                return;
+            }
+            set_message_media_loading(&window, message_id_i64, true);
+            fire(
+                &app,
+                UiCommand::OpenMedia {
+                    chat_id,
+                    message_id: message_id_i64,
+                    file_id: item.media_file_id,
+                    file_name: item.file_name.to_string(),
+                    kind: item.media_kind.to_string(),
+                },
+            );
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_inline_toggle(move |message_id: slint::SharedString| {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+        let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+        if crate::platform::player::inline_active_message() == Some((chat_id, message_id_i64)) {
+            crate::platform::player::inline_toggle();
+        } else {
+            window.invoke_media_clicked(message_id);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_inline_seek(move |message_id: slint::SharedString, fraction: f32| {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+        let Ok(message_id_i64) = message_id.parse::<i64>() else { return };
+        if crate::platform::player::inline_active_message() == Some((chat_id, message_id_i64)) {
+            crate::platform::player::inline_seek_fraction(fraction);
+        }
+    });
+    window.on_inline_stop(move || {
+        crate::platform::player::inline_stop();
+    });
+
+    let weak = window.as_weak();
+    window.on_close_viewer(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_viewer_visible(false);
+            window.set_viewer_loading(false);
+            window.set_viewer_message_id("".into());
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_profile_clicked({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            window.set_profile_title(window.get_open_chat_title());
+            window.set_profile_initial(window.get_open_chat_initial());
+            window.set_profile_avatar(window.get_open_chat_avatar());
+            window.set_profile_has_avatar(window.get_open_chat_has_avatar());
+            window.set_profile_subtitle("".into());
+            window.set_profile_username("".into());
+            window.set_profile_bio("".into());
+            window.set_profile_id("".into());
+            window.set_profile_phone("".into());
+            window.set_profile_members("".into());
+            window.set_profile_online("".into());
+            window.set_profile_kind("".into());
+            window.set_profile_user_id("".into());
+            window.set_profile_media_items(ModelRc::from(std::rc::Rc::new(VecModel::default())));
+            window.set_profile_media_loading(false);
+            window.set_profile_chat_items(ModelRc::from(std::rc::Rc::new(VecModel::default())));
+            window.set_profile_chat_loading(false);
+            window.set_profile_is_pinned(
+                window
+                    .get_chats()
+                    .iter()
+                    .find(|c| c.chat_id == window.get_open_chat_id())
+                    .map(|c| c.is_pinned)
+                    .unwrap_or(false),
+            );
+            window.set_profile_loading(true);
+            window.set_profile_visible(true);
+            fire(&app, UiCommand::RequestProfile(chat_id));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_profile(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_profile_visible(false);
+            window.set_profile_loading(false);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_open_sessions({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            window.set_sessions_visible(true);
+            window.set_sessions_loading(true);
+            fire(&app, UiCommand::RequestSessions);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_sessions(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_sessions_visible(false);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_terminate_session({
+        let app = rt_app.clone();
+        move |session_id: slint::SharedString| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(session_id) = session_id.parse::<i64>() else { return };
+            window.set_sessions_loading(true);
+            fire(&app, UiCommand::TerminateSession(session_id));
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_open_archive({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            window.set_archive_visible(true);
+            window.set_archive_loading(true);
+            fire(&app, UiCommand::RequestArchive);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_close_archive(move || {
+        if let Some(window) = weak.upgrade() {
+            window.set_archive_visible(false);
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_refresh_archive({
+        let app = rt_app.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            window.set_archive_loading(true);
+            fire(&app, UiCommand::RequestArchive);
+        }
+    });
+
+    let weak = window.as_weak();
+    let archive_app = rt_app.clone();
+    window.on_archive_open_media(move |index: i32| {
+        let Some(window) = weak.upgrade() else { return };
+        let Some(item) = window.get_archive_items().row_data(index as usize) else { return };
+        let path = item.media_path.to_string();
+        let kind = item.media_kind.to_string();
+        if !path.is_empty() {
+            open_archive_path(&window, &path, &kind);
+            return;
+        }
+        // No full file was saved when this message was deleted: show the stored preview
+        // immediately, then ask TDLib whether the original file is still in its cache.
+        if item.has_photo {
+            window.set_viewer_message_id("".into());
+            window.set_viewer_image(item.photo);
+            window.set_viewer_visible(true);
+        }
+        let file_id = item.media_file_id;
+        if file_id != 0 {
+            window.set_viewer_loading(true);
+            let chat_id = item.chat_id.parse::<i64>().unwrap_or(0);
+            let message_id = item.message_id.parse::<i64>().unwrap_or(0);
+            fire(
+                &archive_app,
+                UiCommand::OpenArchiveMedia { chat_id, message_id, file_id, kind },
+            );
+        }
+    });
+}
+
+static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+static STATUS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Last media-open request: guards against a double click launching two players.
+static LAST_MEDIA_OPEN: std::sync::Mutex<Option<(i64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// (chat_id, pinned messages newest-first, current index) for the open chat.
+static PINNED_STATE: std::sync::Mutex<(i64, Vec<(i64, String)>, usize)> =
+    std::sync::Mutex::new((0, Vec::new(), 0));
+
+fn open_archive_path(window: &AppWindow, path: &str, kind: &str) {
+    if kind == "photo" {
+        if let Ok(image) = image::open(path) {
+            let rgba = image.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            window.set_viewer_message_id("".into());
+            window.set_viewer_image(rgba_image(rgba.as_raw(), width, height));
+            window.set_viewer_loading(false);
+            window.set_viewer_visible(true);
+        }
+    } else if kind == "document" {
+        open_file_with_default_app(path);
+    } else {
+        crate::platform::player::open(window, path, "", kind);
+    }
+}
+
+fn open_file_with_default_app(path: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        // `cmd /C start` flashes a console window; explorer.exe is a GUI process and hands
+        // the file to the registered application without a CMD window.
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+}
+
+fn fire(app: &Arc<App>, cmd: UiCommand) {
+    let app = app.clone();
+    let handle = RUNTIME.get().expect("runtime handle was not initialized").clone();
+    handle.spawn(async move {
+        app.send_command(cmd).await;
+    });
+}
+
+fn spawn_event_pump(
+    window: &AppWindow,
+    app: Arc<App>,
+    runtime: &'static tokio::runtime::Runtime,
+    chats: SharedChats,
+) {
+    let weak = window.as_weak();
+    runtime.spawn(async move {
+        loop {
+            let Some(event) = app.next_event().await else { break };
+            let weak = weak.clone();
+            let chats = chats.clone();
+            let app = app.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(window) = weak.upgrade() else { return };
+                apply_event(&window, event, &chats, &app);
+                // Any event can rebuild a row from a raw message and reset its date label.
+                // Recompute separators once per event so only the first message of a day
+                // carries one.
+                reannotate_open_chat_dates(&window);
+            });
+        }
+    });
+}
+
+fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &Arc<App>) {
+    match event {
+        CoreEvent::AuthStepChanged(step) => apply_auth_step(window, step),
+        CoreEvent::AuthError(message) => {
+            window.set_status_message(message.into());
+        }
+        CoreEvent::SettingsLoaded {
+            notifications_enabled,
+            hide_muted_chats,
+            theme_mode,
+            archive_keep_forever,
+            notification_sound,
+            auto_download_media,
+        } => {
+            window.set_notifications_enabled(notifications_enabled);
+            window.set_notification_sound(notification_sound);
+            window.set_auto_download_media(auto_download_media);
+            platform::notifications::set_sound_enabled(notification_sound);
+            window.set_hide_muted_chats(hide_muted_chats);
+            window.set_archive_keep_forever(archive_keep_forever);
+            chats.lock().unwrap().hide_muted = hide_muted_chats;
+            apply_theme(window, theme_mode);
+            refresh_chat_model(window, chats);
+        }
+        CoreEvent::ChatListLoading(loading) => {
+            window.set_chats_loading(loading);
+        }
+        CoreEvent::ChatSearchResults { query, chats: list } => {
+            if window.get_chat_search().to_string() != query {
+                return; // a newer query is already in flight
+            }
+            let mut rows: Vec<ChatRow> = list.iter().map(to_chat_row).collect();
+            let needle = query.trim().to_lowercase();
+            {
+                let state = chats.lock().unwrap();
+                for local in &state.all {
+                    if rows.iter().any(|r| r.chat_id == local.chat_id) {
+                        continue;
+                    }
+                    if local.title.to_lowercase().contains(&needle)
+                        || local.preview.to_lowercase().contains(&needle)
+                    {
+                        rows.push(local.clone());
+                    }
+                }
+            }
+            chats.lock().unwrap().search_results = Some(rows);
+            refresh_chat_model(window, chats);
+        }
+        CoreEvent::ChatListLoaded(list) => {
+            let rows: Vec<ChatRow> = list.iter().map(to_chat_row).collect();
+            {
+                let mut state = chats.lock().unwrap();
+                let old = std::mem::take(&mut state.all);
+                state.all = rows
+                    .into_iter()
+                    .map(|row| {
+                        let previous = old.iter().find(|c| c.chat_id == row.chat_id);
+                        merge_chat_row(previous, row)
+                    })
+                    .collect();
+            }
+            refresh_chat_model(window, chats);
+            let token = window.get_chat_list_reset_token() + 1;
+            window.set_chat_list_reset_token(token);
+
+            if std::env::var("TG_LOAD_MORE").is_ok() {
+                window.invoke_load_more_chats();
+            }
+
+            if let Ok(wanted) = std::env::var("TG_OPEN_CHAT_ON_START") {
+                let chat_id = if wanted == "first" {
+                    chats.lock().unwrap().all.first().map(|c| c.chat_id.to_string())
+                } else {
+                    Some(wanted)
+                };
+                if let Some(chat_id) = chat_id {
+                    window.invoke_open_chat(chat_id.into());
+                }
+            }
+        }
+        CoreEvent::ChatAvatarReady { chat_id, image } => {
+            let (row, search_active) = {
+                let mut state = chats.lock().unwrap();
+                let row = state
+                    .all
+                    .iter_mut()
+                    .find(|c| c.chat_id == chat_id)
+                    .map(|c| {
+                        c.avatar = Some(image.clone());
+                        c.clone()
+                    });
+                let search_active = if let Some(results) = &mut state.search_results {
+                    for item in results.iter_mut().filter(|c| c.chat_id == chat_id) {
+                        item.avatar = Some(image.clone());
+                    }
+                    true
+                } else {
+                    false
+                };
+                (row, search_active)
+            };
+            if search_active {
+                refresh_chat_model(window, chats);
+            } else if let Some(row) = row.clone() {
+                replace_chat_row(window, &row_to_item(&row));
+            }
+            if window.get_forward_picker_visible() {
+                if let Some(row) = &row {
+                    let item = row_to_item(row);
+                    let model = window.get_forward_items();
+                    if let Some(vec_model) =
+                        model.as_any().downcast_ref::<VecModel<ChatItem>>()
+                    {
+                        if let Some(idx) = (0..vec_model.row_count()).find(|&i| {
+                            vec_model
+                                .row_data(i)
+                                .map(|c| c.chat_id == item.chat_id)
+                                .unwrap_or(false)
+                        }) {
+                            vec_model.remove(idx);
+                            vec_model.insert(idx, item);
+                        }
+                    }
+                }
+            }
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                window.set_open_chat_has_avatar(true);
+                window.set_open_chat_avatar(to_slint_image(&image));
+            }
+        }
+        CoreEvent::ProfileLoaded(profile) => {
+            window.set_profile_loading(false);
+            window.set_profile_title(profile.title.into());
+            window.set_profile_subtitle(profile.subtitle.into());
+            window.set_profile_username(profile.username.into());
+            window.set_profile_bio(profile.bio.into());
+            window.set_profile_id(profile.telegram_id.into());
+            window.set_profile_phone(profile.phone.into());
+            window.set_profile_members(profile.members_label.into());
+            window.set_profile_online(profile.online_label.into());
+            window.set_profile_kind(profile.kind_label.into());
+            window.set_profile_user_id(
+                profile.user_id.map(|id| id.to_string()).unwrap_or_default().into(),
+            );
+            window.set_profile_initial(profile.initial.into());
+            // Keep the avatar we already have from the chat list if the profile download has
+            // not finished yet, instead of blanking it to the letter fallback.
+            if let Some(avatar) = &profile.avatar {
+                window.set_profile_has_avatar(true);
+                window.set_profile_avatar(to_slint_image(avatar));
+            }
+        }
+        CoreEvent::FileProgress {
+            file_id,
+            downloaded,
+            total,
+            completed,
+            active,
+            path,
+        } => {
+            apply_file_progress(&window, file_id, downloaded, total, completed, active, &path);
+        }
+        CoreEvent::DownloadFinished { path } => {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{path}"))
+                    .spawn();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new(".")))
+                    .spawn();
+            }
+        }
+        CoreEvent::MediaOpened {
+            chat_id,
+            message_id,
+            path,
+            kind,
+        } => {
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                set_message_media_loading(window, message_id, false);
+            }
+            if kind == "photo" {
+                if let Ok(image) = slint::Image::load_from_path(std::path::Path::new(&path)) {
+                    window.set_viewer_message_id("".into());
+                    window.set_viewer_image(image);
+                    window.set_viewer_loading(false);
+                    window.set_viewer_visible(true);
+                }
+            } else if kind == "document" {
+                open_file_with_default_app(&path);
+            } else if matches!(kind.as_str(), "voice" | "audio" | "video_note") {
+                crate::platform::player::inline_start(
+                    window,
+                    &path,
+                    chat_id,
+                    message_id,
+                    &kind,
+                    "",
+                );
+            } else {
+                crate::platform::player::inline_stop();
+                crate::platform::player::open(window, &path, "", &kind);
+            }
+        }
+        CoreEvent::ArchiveMediaReady { chat_id, message_id, path, kind } => {
+            if matches!(kind.as_str(), "voice" | "audio" | "video_note") {
+                crate::platform::player::inline_start(
+                    window,
+                    &path,
+                    chat_id,
+                    message_id,
+                    &kind,
+                    "",
+                );
+            } else {
+                open_archive_path(window, &path, &kind);
+            }
+            if kind == "photo" {
+                window.set_viewer_loading(false);
+            }
+        }
+        CoreEvent::ArchiveMediaFailed { chat_id: _, message_id: _ } => {
+            window.set_viewer_loading(false);
+            window.set_status_message(
+                "Full media is no longer available; showing the saved preview.".into(),
+            );
+        }
+        CoreEvent::MediaOpenFailed { chat_id, message_id } => {
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                set_message_media_loading(window, message_id, false);
+            }
+            window.set_status_message("Could not download this media file.".into());
+        }
+        CoreEvent::MessageSearchResults { chat_id, query, messages } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id)
+                || window.get_chat_search_query().to_string() != query
+            {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window
+                .get_open_chat_read_outbox()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let is_channel = window.get_open_chat_is_channel();
+            let auto_download = window.get_auto_download_media();
+            let items: Vec<MessageItem> = messages
+                .iter()
+                .map(|m| to_message_item(m, &chat_title, read_outbox, is_channel, auto_download, false))
+                .collect();
+            window.set_chat_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+            window.set_chat_search_loading(false);
+        }
+        CoreEvent::MessageJumped { chat_id, messages, target_id } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window
+                .get_open_chat_read_outbox()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let is_channel = window.get_open_chat_is_channel();
+            let auto_download = window.get_auto_download_media();
+            let mut items: Vec<MessageItem> = messages
+                .iter()
+                .map(|m| to_message_item(m, &chat_title, read_outbox, is_channel, auto_download, true))
+                .collect();
+            annotate_dates(&mut items);
+            layout_message_rows(&mut items);
+            let index = items
+                .iter()
+                .position(|m| m.message_id == target_id.to_string().as_str());
+            window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+            window.set_chat_follow_bottom(false);
+            if let Some(index) = index {
+                window.set_open_chat_jump_index(index as i32);
+            }
+            window.set_chat_search_loading(false);
+        }
+        CoreEvent::MessageReactionUpdated { chat_id, message } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window
+                .get_open_chat_read_outbox()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let mut item = to_message_item(
+                &message,
+                &chat_title,
+                read_outbox,
+                window.get_open_chat_is_channel(),
+                window.get_auto_download_media(),
+                true,
+            );
+            // A reaction rebuilds one row in place; keep the date separator only if this row
+            // is still the first one of its day.
+            if let Some(model) = window.get_open_chat_messages()
+                .as_any()
+                .downcast_ref::<VecModel<MessageItem>>()
+            {
+                if let Some(idx) = find_message_row(model, message.id) {
+                    if idx > 0 {
+                        if let Some(prev) = model.row_data(idx - 1) {
+                            if prev.date_key == item.date_key {
+                                item.date_label = slint::SharedString::default();
+                            }
+                        }
+                    }
+                }
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                if let Some(idx) = (0..vec_model.row_count()).find(|&i| {
+                    vec_model
+                        .row_data(i)
+                        .map(|m| m.message_id == item.message_id)
+                        .unwrap_or(false)
+                }) {
+                    if let Some(existing) = vec_model.row_data(idx) {
+                        preserve_loaded_photo(&mut item, &existing);
+                    }
+                    // Rebuild the row so Slint doesn't keep the old image texture when the
+                    // reaction line changes the bubble's height.
+                    vec_model.remove(idx);
+                    vec_model.insert(idx, item);
+                    relayout_message_model(vec_model);
+                }
+            }
+        }
+        CoreEvent::Forwarded { to_chat_id, count } => {
+            let title = chats
+                .lock()
+                .unwrap()
+                .all
+                .iter()
+                .find(|c| c.chat_id == to_chat_id)
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "chat".to_string());
+            window.set_forward_picker_visible(false);
+            window.set_forward_message_id("".into());
+            window.set_status_message(format!("Forwarded {count} message(s) to {title}").into());
+        }
+        CoreEvent::ForwardTargets { query, chats: results } => {
+            if !window.get_forward_picker_visible()
+                || window.get_forward_query().to_string() != query
+            {
+                return;
+            }
+            let items: Vec<ChatItem> = results
+                .iter()
+                .map(|c| row_to_item(&to_chat_row(c)))
+                .collect();
+            window.set_forward_items(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+        }
+        CoreEvent::Info(message) => {
+            window.set_status_message(message.into());
+        }
+        CoreEvent::SessionsLoaded(sessions) => {
+            let items: Vec<SessionItem> = sessions
+                .iter()
+                .map(|s| SessionItem {
+                    session_id: s.id.to_string().into(),
+                    device: s.device.clone().into(),
+                    location: s.location.clone().into(),
+                    last_active: s.last_active.clone().into(),
+                    is_current: s.is_current,
+                })
+                .collect();
+            window.set_sessions_items(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+            window.set_sessions_loading(false);
+        }
+        CoreEvent::ProfileMediaLoaded { tab: _, items } => {
+            window.set_profile_media_loading(false);
+            let rows: Vec<ProfileMediaRow> = items
+                .into_iter()
+                .map(|item| ProfileMediaRow {
+                    title: item.title.into(),
+                    subtitle: item.subtitle.into(),
+                    kind: item.kind.into(),
+                })
+                .collect();
+            window.set_profile_media_items(ModelRc::from(std::rc::Rc::new(VecModel::from(rows))));
+        }
+        CoreEvent::ProfileChatsLoaded { items } => {
+            window.set_profile_chat_loading(false);
+            let rows: Vec<ProfileChatRow> = items
+                .into_iter()
+                .map(|item| ProfileChatRow {
+                    chat_id: item.chat_id.to_string().into(),
+                    title: item.title.into(),
+                    subtitle: item.subtitle.into(),
+                    initial: item.initial.into(),
+                })
+                .collect();
+            window.set_profile_chat_items(ModelRc::from(std::rc::Rc::new(VecModel::from(rows))));
+        }
+        CoreEvent::ArchiveLoaded(entries) => {
+            let items: Vec<ArchivedItem> = entries
+                .iter()
+                .map(|e| {
+                    // The SQLite preview is the 20px minithumbnail for older rows. The ~320px
+                    // thumbnail cache is written as soon as the chat was opened, so prefer it
+                    // here: the archive list gets a sharp image immediately, without spawning
+                    // any TDLib work.
+                    let thumb_path = platform::files::thumb_cache_dir()
+                        .join(format!("{}_{}.png", e.chat_id, e.message_id));
+                    let thumb = if thumb_path.is_file() {
+                        slint::Image::load_from_path(&thumb_path).ok()
+                    } else {
+                        None
+                    };
+                    let (photo, has_photo, media_aspect) = match thumb {
+                        Some(image) => {
+                            let aspect = image::image_dimensions(&thumb_path)
+                                .ok()
+                                .filter(|(w, _)| *w > 0)
+                                .map(|(w, h)| h as f32 / w as f32)
+                                .unwrap_or(0.0);
+                            (image, true, aspect)
+                        }
+                        None => {
+                            let aspect = if e.media_width > 0 {
+                                e.media_height as f32 / e.media_width as f32
+                            } else {
+                                0.0
+                            };
+                            (
+                                e.image.as_ref().map(to_slint_image).unwrap_or_default(),
+                                e.image.is_some(),
+                                aspect,
+                            )
+                        }
+                    };
+                    ArchivedItem {
+                        chat_id: e.chat_id.to_string().into(),
+                        message_id: e.message_id.to_string().into(),
+                        chat_title: e.chat_title.clone().into(),
+                        sender_name: e.sender_name.clone().into(),
+                        text: e.text.clone().into(),
+                        time_label: platform::timefmt::chat_time(e.date).into(),
+                        has_photo,
+                        photo,
+                        media_path: e.media_path.clone().unwrap_or_default().into(),
+                        media_kind: e.media_kind.clone().into(),
+                        media_file_id: e.media_file_id.unwrap_or(0),
+                        media_aspect,
+                    }
+                })
+                .collect();
+            window.set_archive_items(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+            window.set_archive_loading(false);
+        }
+        CoreEvent::ChatUpdated(chat) => {
+            let previous = chats
+                .lock()
+                .unwrap()
+                .all
+                .iter()
+                .find(|c| c.chat_id == chat.id)
+                .cloned();
+            let row = merge_chat_row(previous.as_ref(), to_chat_row(&chat));
+            let is_open = window.get_open_chat_id().parse::<i64>() == Ok(chat.id);
+            let known = chats
+                .lock()
+                .unwrap()
+                .all
+                .iter()
+                .any(|c| c.chat_id == row.chat_id);
+            if !known && !is_open {
+                // The list is lazy: don't let background updates silently grow it back to "all
+                // chats". Unknown chats will appear when the user scrolls that far.
+                return;
+            }
+            let (filtered, moved, search_active) = {
+                let mut state = chats.lock().unwrap();
+                let search_active = state.search_results.is_some();
+                let old = state.all.iter().find(|c| c.chat_id == row.chat_id).cloned();
+                let moved = old
+                    .as_ref()
+                    .map(|o| o.last_message_date < row.last_message_date || o.is_pinned != row.is_pinned)
+                    .unwrap_or(true);
+
+                if !moved && old.is_some() {
+                    if let Some(existing) = state.all.iter_mut().find(|c| c.chat_id == row.chat_id) {
+                        *existing = row.clone();
+                    }
+                } else {
+                    state.all.retain(|c| c.chat_id != row.chat_id);
+                    let insert_at = if row.is_pinned {
+                        0
+                    } else {
+                        state.all.iter().take_while(|c| c.is_pinned).count()
+                    };
+                    let len = state.all.len();
+                    state.all.insert(insert_at.min(len), row.clone());
+                }
+                (!state.filter.trim().is_empty(), moved, search_active)
+            };
+
+            if search_active {
+                // Update the matching search-result row too (unread badge, preview, pin state).
+                let changed = {
+                    let mut state = chats.lock().unwrap();
+                    if let Some(results) = &mut state.search_results {
+                        if let Some(existing) = results.iter_mut().find(|c| c.chat_id == row.chat_id) {
+                            *existing = row.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    refresh_chat_model(window, chats);
+                }
+            } else if filtered {
+                refresh_chat_model(window, chats);
+            } else {
+                let item = row_to_item(&row);
+                if moved {
+                    move_chat_row(window, &item);
+                } else {
+                    update_chat_row(window, &item);
+                }
+            }
+
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat.id) {
+                window.set_open_chat_read_outbox(chat.last_read_outbox_message_id.to_string().into());
+                window.set_open_chat_can_send(chat.can_send);
+                window.set_open_chat_can_send_media(chat.can_send_media);
+                if window.get_profile_visible() {
+                    window.set_profile_is_pinned(chat.is_pinned);
+                }
+                apply_read_state(window, chat.last_read_outbox_message_id);
+            }
+        }
+        CoreEvent::ChatListAppended(list) => {
+            let rows: Vec<ChatRow> = list.iter().map(to_chat_row).collect();
+            let (filtered, search_active) = {
+                let mut state = chats.lock().unwrap();
+                state.all.extend(rows.clone());
+                (
+                    !state.filter.trim().is_empty() || state.hide_muted,
+                    state.search_results.is_some(),
+                )
+            };
+            if search_active {
+                return;
+            }
+            if filtered {
+                refresh_chat_model(window, chats);
+            } else {
+                let model = window.get_chats();
+                if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<ChatItem>>() {
+                    for row in &rows {
+                        vec_model.push(row_to_item(row));
+                    }
+                }
+            }
+        }
+        CoreEvent::MessagesLoaded { chat_id, messages, is_initial_page } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window
+                .get_open_chat_read_outbox()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let is_channel = window.get_open_chat_is_channel();
+            let mut new_items: Vec<MessageItem> = messages
+                .iter()
+                .map(|m| to_message_item(m, &chat_title, read_outbox, is_channel, window.get_auto_download_media(), true))
+                .collect();
+            annotate_dates(&mut new_items);
+            let model = window.get_open_chat_messages();
+            let old_count = model.row_count();
+            let old_first = model
+                .row_data(0)
+                .and_then(|m| m.message_id.parse::<i64>().ok());
+            let old_total = model
+                .row_data(old_count.saturating_sub(1))
+                .map(|m| m.row_y + m.row_height)
+                .unwrap_or(0);
+
+            if is_initial_page {
+                layout_message_rows(&mut new_items);
+                let new_first = new_items
+                    .first()
+                    .and_then(|m| m.message_id.parse::<i64>().ok());
+                let new_total = new_items
+                    .last()
+                    .map(|m| m.row_y + m.row_height)
+                    .unwrap_or(0);
+                let prepended = old_count > 0
+                    && new_items.len() > old_count
+                    && matches!((old_first, new_first), (Some(old), Some(new)) if new < old);
+                let photo = new_items
+                    .iter()
+                    .find(|m| m.has_photo && m.photo_file_id != 0)
+                    .map(|m| (m.message_id.clone(), m.photo_file_id));
+                window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(new_items))));
+                if old_count == 0 {
+                    // First fill of a freshly opened chat: rows are still using estimated
+                    // heights. Let Slint measure them under the loading overlay, then apply the
+                    // final offsets and jump to the bottom in one go, so the user never sees
+                    // the list twitch while it settles.
+                    MEASURED_ROWS.with(|m| m.borrow_mut().clear());
+                    let weak = window.as_weak();
+                    slint::Timer::single_shot(std::time::Duration::from_millis(0), move || {
+                        if let Some(window) = weak.upgrade() {
+                            finalize_initial_chat(&window, 0);
+                        }
+                    });
+                } else if prepended {
+                    // Do not shift by the *estimated* added height: wait until all rows above
+                    // the previously-first message have real measured heights, then adjust by
+                    // their exact total height.
+                    if let Some(anchor) = old_first {
+                        PENDING_PREPEND_ANCHOR.with(|p| *p.borrow_mut() = Some(anchor));
+                    }
+                    window.set_messages_loading(false);
+                } else {
+                    let token = window.get_open_chat_scroll_token() + 1;
+                    window.set_open_chat_scroll_token(token);
+                    window.set_messages_loading(false);
+                }
+                if std::env::var("TG_OPEN_FIRST_PHOTO").is_ok() {
+                    if let Some((message_id, file_id)) = photo {
+                        window.invoke_image_clicked(message_id, file_id);
+                    }
+                }
+                if std::env::var("TG_OPEN_PROFILE").is_ok() {
+                    window.invoke_profile_clicked();
+                }
+
+            } else if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                let added_height: i32 = new_items.iter().map(|item| item.row_height).sum();
+                for (i, item) in new_items.into_iter().enumerate() {
+                    vec_model.insert(i, item);
+                }
+                relayout_message_model(vec_model);
+                if window.get_chat_follow_bottom() {
+                    let token = window.get_open_chat_scroll_token() + 1;
+                    window.set_open_chat_scroll_token(token);
+                } else {
+                    window.set_open_chat_preserve_scroll(added_height);
+                }
+            }
+        }
+        CoreEvent::MessagesAppended { chat_id, messages } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window
+                .get_open_chat_read_outbox()
+                .parse::<i64>()
+                .unwrap_or(0);
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                let mut items: Vec<MessageItem> = messages
+                    .iter()
+                    .map(|m| {
+                        to_message_item(
+                            m,
+                            &chat_title,
+                            read_outbox,
+                            window.get_open_chat_is_channel(),
+                            window.get_auto_download_media(),
+                            true,
+                        )
+                    })
+                    .collect();
+                annotate_dates(&mut items);
+                let start = vec_model.row_count();
+                for (i, item) in items.into_iter().enumerate() {
+                    vec_model.insert(start + i, item);
+                }
+                relayout_message_model(vec_model);
+                if window.get_chat_follow_bottom() {
+                    let token = window.get_open_chat_scroll_token() + 1;
+                    window.set_open_chat_scroll_token(token);
+                }
+            }
+        }
+        CoreEvent::NewMessage { message, notify } => {
+            let is_open = window.get_open_chat_id().parse::<i64>() == Ok(message.chat_id);
+            if is_open {
+                let chat_title = window.get_open_chat_title().to_string();
+                let read_outbox = window.get_open_chat_read_outbox().parse::<i64>().unwrap_or(0);
+                let model = window.get_open_chat_messages();
+                if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                    let mut item = to_message_item(
+                        &message,
+                        &chat_title,
+                        read_outbox,
+                        window.get_open_chat_is_channel(),
+                        window.get_auto_download_media(),
+                        true,
+                    );
+                    if let Some(idx) = find_message_row(vec_model, message.id) {
+                        if let Some(existing) = vec_model.row_data(idx) {
+                            preserve_reply_fields(&mut item, &existing);
+                        }
+                        vec_model.set_row_data(idx, item);
+                        relayout_message_model(vec_model);
+                    } else {
+                        let last_row = vec_model.row_data(vec_model.row_count().saturating_sub(1));
+                        let previous = last_row
+                            .as_ref()
+                            .map(|last| last.row_y + last.row_height)
+                            .unwrap_or(0);
+                        if last_row.map(|last| last.date_key == item.date_key).unwrap_or(false) {
+                            item.date_label = slint::SharedString::default();
+                        }
+                        item.row_y = previous;
+                        item.reveal = false;
+                        vec_model.push(item);
+                        reannotate_model_dates(vec_model);
+                        reveal_message_later(&window, message.chat_id, message.id);
+                    }
+                }
+                if message.is_outgoing || window.get_chat_follow_bottom() {
+                    // Own messages always bring the view down; incoming ones only when the
+                    // user is already near the bottom, so reading history isn't interrupted.
+                    if message.is_outgoing {
+                        window.set_chat_follow_bottom(true);
+                        // Exact, event-driven follow-up: apply_measured_heights() scrolls
+                        // again once Slint reports the real height of the new last row.
+                        FORCE_BOTTOM_AFTER_MEASURE.set(true);
+                    }
+                    let token = window.get_open_chat_scroll_token() + 1;
+                    window.set_open_chat_scroll_token(token);
+                }
+            }
+
+            if notify && !is_open {
+                let chat_title = window
+                    .get_chats()
+                    .iter()
+                    .find(|c| c.chat_id.as_str().parse::<i64>().ok() == Some(message.chat_id))
+                    .map(|c| c.title.to_string())
+                    .unwrap_or_else(|| message.sender_name.clone());
+                platform::notifications::notify(
+                    &chat_title,
+                    if message.text.is_empty() { "New message" } else { &message.text },
+                );
+            }
+        }
+        CoreEvent::MessageSent { chat_id, old_message_id, message, failed } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let read_outbox = window.get_open_chat_read_outbox().parse::<i64>().unwrap_or(0);
+            let mut item = to_message_item(
+                &message,
+                &chat_title,
+                read_outbox,
+                window.get_open_chat_is_channel(),
+                window.get_auto_download_media(),
+                true,
+            );
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                let idx = find_message_row(vec_model, old_message_id)
+                    .or_else(|| find_message_row(vec_model, message.id));
+                if let Some(idx) = idx {
+                    if let Some(existing) = vec_model.row_data(idx) {
+                        preserve_reply_fields(&mut item, &existing);
+                        preserve_loaded_photo(&mut item, &existing);
+                    }
+                    vec_model.set_row_data(idx, item);
+                    relayout_message_model(vec_model);
+                } else if !failed {
+                    item.row_y = vec_model
+                        .row_data(vec_model.row_count().saturating_sub(1))
+                        .map(|last| last.row_y + last.row_height)
+                        .unwrap_or(0);
+                    item.reveal = false;
+                    vec_model.push(item);
+                    reveal_message_later(&window, chat_id, message.id);
+                }
+            }
+        }
+        CoreEvent::MessageSenderResolved { chat_id, message_id, sender_name } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let numeric = sender_name
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-');
+            let name = if sender_name == chat_title || numeric {
+                String::new()
+            } else {
+                sender_name
+            };
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                if let Some(idx) = find_message_row(vec_model, message_id) {
+                    if let Some(mut item) = vec_model.row_data(idx) {
+                        if !item.is_outgoing && item.sender_name.as_str() != name {
+                            item.sender_name = name.into();
+                            item.row_height = message_item_height(&item);
+                            vec_model.set_row_data(idx, item);
+                            relayout_message_model(vec_model);
+                        }
+                    }
+                }
+            }
+        }
+        CoreEvent::MessageSendersResolved { chat_id, names } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let chat_title = window.get_open_chat_title().to_string();
+            let names: HashMap<i64, String> = names
+                .into_iter()
+                .filter(|(_, name)| {
+                    !name.is_empty()
+                        && name != &chat_title
+                        && !name.chars().all(|c| c.is_ascii_digit() || c == '-')
+                })
+                .collect();
+            if names.is_empty() {
+                return;
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                let mut changed = false;
+                for idx in 0..vec_model.row_count() {
+                    let Some(mut item) = vec_model.row_data(idx) else { continue };
+                    if item.is_outgoing {
+                        continue;
+                    }
+                    let Ok(id) = item.message_id.parse::<i64>() else { continue };
+                    let Some(name) = names.get(&id) else { continue };
+                    if item.sender_name.as_str() == name {
+                        continue;
+                    }
+                    item.sender_name = name.as_str().into();
+                    item.row_height = message_item_height(&item);
+                    vec_model.set_row_data(idx, item);
+                    changed = true;
+                }
+                if changed {
+                    relayout_message_model(vec_model);
+                }
+            }
+        }
+        CoreEvent::MessageEdited { chat_id, message_id, text } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                if let Some(idx) = find_message_row(vec_model, message_id) {
+                    if let Some(mut item) = vec_model.row_data(idx) {
+                        item.text = text.into();
+                        item.row_height = message_item_height(&item);
+                        vec_model.set_row_data(idx, item);
+                        relayout_message_model(vec_model);
+                    }
+                }
+            }
+        }
+        CoreEvent::MessageViews { chat_id, message_id, views } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                if let Some(idx) = find_message_row(vec_model, message_id) {
+                    if let Some(mut item) = vec_model.row_data(idx) {
+                        item.views_label = format_views(views).into();
+                        vec_model.set_row_data(idx, item);
+                    }
+                }
+            }
+        }
+        CoreEvent::MessageRemoved { chat_id, message_id } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                if let Some(idx) = find_message_row(vec_model, message_id) {
+                    // Keep a tombstone in the conversation instead of making the message
+                    // vanish. The archive screen keeps the full deleted entry as well.
+                    if let Some(mut item) = vec_model.row_data(idx) {
+                        item.is_deleted = true;
+                        item.row_height = message_item_height(&item);
+                        vec_model.set_row_data(idx, item);
+                        relayout_message_model(vec_model);
+                    }
+                }
+            }
+        }
+        CoreEvent::PinnedMessage { chat_id, message_id, preview } => {
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                window.set_open_chat_pinned_id(message_id.to_string().into());
+                window.set_open_chat_pinned_preview(preview.into());
+            }
+        }
+        CoreEvent::PinnedList { chat_id, items } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            if items.is_empty() {
+                *PINNED_STATE.lock().unwrap() = (chat_id, Vec::new(), 0);
+                window.set_open_chat_pinned_id("".into());
+                window.set_open_chat_pinned_preview("".into());
+                window.set_open_chat_pinned_index(0);
+                window.set_open_chat_pinned_total(0);
+                return;
+            }
+            let total = items.len() as i32;
+            let (message_id, preview) = items[0].clone();
+            *PINNED_STATE.lock().unwrap() = (chat_id, items, 0);
+            window.set_open_chat_pinned_id(message_id.to_string().into());
+            window.set_open_chat_pinned_preview(preview.into());
+            window.set_open_chat_pinned_index(1);
+            window.set_open_chat_pinned_total(total);
+        }
+        CoreEvent::ChatCanSend { chat_id, can_send, can_send_media } => {
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                window.set_open_chat_can_send(can_send);
+                window.set_open_chat_can_send_media(can_send_media);
+            }
+        }
+        CoreEvent::ChatStatus { chat_id, text } => {
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                window.set_open_chat_status(text.into());
+            }
+        }
+        CoreEvent::ChatAction { chat_id, text } => {
+            // Typing is shown in the chat-list preview as well as the open-chat subtitle.
+            let typing_row = {
+                let state = chats.lock().unwrap();
+                state.all.iter().find(|c| c.chat_id == chat_id).cloned()
+            };
+            if let Some(mut row) = typing_row {
+                if !text.is_empty() {
+                    row.preview = text.clone();
+                }
+                update_chat_row(window, &row_to_item(&row));
+            }
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                window.set_open_chat_status(text.clone().into());
+                if !text.is_empty() {
+                    // TDLib doesn't reliably send chatActionCancel; clear the "typing..." hint
+                    // after a few seconds and restore the last message preview.
+                    let gen = STATUS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let weak = window.as_weak();
+                    let app = app.clone();
+                    let chats = chats.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(6));
+                        if STATUS_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(window) = weak.upgrade() {
+                                if window.get_open_chat_status().as_str() == text {
+                                    window.set_open_chat_status("".into());
+                                }
+                                refresh_chat_row_from_state(&window, &chats, chat_id);
+                                fire(&app, UiCommand::RequestChatStatus(chat_id));
+                            }
+                        });
+                    });
+                } else {
+                    refresh_chat_row_from_state(window, chats, chat_id);
+                }
+            } else if text.is_empty() {
+                refresh_chat_row_from_state(window, chats, chat_id);
+            }
+        }
+        CoreEvent::MessagePhotoReady { chat_id, message_id, image } => {
+            remember_message_photo(chat_id, message_id, &image);
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            // If the viewer was opened from a click that beat the thumbnail download, upgrade
+            // the visible preview as soon as the sharp 320px version arrives.
+            if window.get_viewer_visible()
+                && window.get_viewer_loading()
+                && window.get_viewer_message_id().to_string() == message_id.to_string()
+            {
+                window.set_viewer_image(to_slint_image(&image));
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                let wanted = message_id.to_string();
+                if let Some(idx) = (0..vec_model.row_count()).find(|&i| {
+                    vec_model
+                        .row_data(i)
+                        .map(|m| m.message_id.as_str() == wanted)
+                        .unwrap_or(false)
+                }) {
+                    if let Some(mut item) = vec_model.row_data(idx) {
+                        item.photo = to_slint_image(&image);
+                        item.has_photo = true;
+                        item.photo_loading = false;
+                        // Slint's recycled ListView row does not always notice that an `image`
+                        // property changed from a 20px minithumbnail to a sharp preview. Replace
+                        // the row instead of mutating it so the component is rebuilt.
+                        vec_model.remove(idx);
+                        vec_model.insert(idx, item);
+                        // Row height is fixed at 170px for photos, so loading the sharper
+                        // preview must never move the scroll position.
+                    }
+                }
+            }
+        }
+        CoreEvent::MessagePhotoFailed { chat_id, message_id } => {
+            if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+                return;
+            }
+            let model = window.get_open_chat_messages();
+            if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+                let wanted = message_id.to_string();
+                if let Some(idx) = (0..vec_model.row_count()).find(|&i| {
+                    vec_model
+                        .row_data(i)
+                        .map(|m| m.message_id.as_str() == wanted)
+                        .unwrap_or(false)
+                }) {
+                    if let Some(mut item) = vec_model.row_data(idx) {
+                        item.photo_loading = false;
+                        vec_model.set_row_data(idx, item);
+                    }
+                }
+            }
+        }
+        CoreEvent::FullSizeImageReady { chat_id, message_id, rgba8, width, height } => {
+            set_message_media_loading(window, message_id, false);
+            if window.get_viewer_visible()
+                && window.get_open_chat_id().parse::<i64>() == Ok(chat_id)
+                && window.get_viewer_message_id().to_string() == message_id.to_string()
+            {
+                window.set_viewer_image(rgba_image(&rgba8, width, height));
+                window.set_viewer_loading(false);
+            }
+        }
+        CoreEvent::FullSizeImageFailed { chat_id, message_id } => {
+            set_message_media_loading(window, message_id, false);
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id)
+                && window.get_viewer_message_id().to_string() == message_id.to_string()
+            {
+                window.set_viewer_loading(false);
+            }
+        }
+        CoreEvent::MessageDeleted { .. } => {
+            if window.get_archive_visible() {
+                // Keep the archive view fresh if it is open while a deletion arrives.
+                window.set_archive_loading(true);
+                fire(app, UiCommand::RequestArchive);
+            }
+        }
+        CoreEvent::Error(message) => {
+            log::error!("core error: {message}");
+            window.set_messages_loading(false);
+            window.set_chats_loading(false);
+        }
+    }
+}
+
+fn navigate_pin(window: &AppWindow, app: &Arc<App>, direction: i32) {
+    let (chat_id, message_id, index, total) = {
+        let mut state = PINNED_STATE.lock().unwrap();
+        let (chat_id, items, current) = &mut *state;
+        if items.is_empty() {
+            return;
+        }
+        let len = items.len() as i32;
+        *current = ((*current as i32 + direction).rem_euclid(len)) as usize;
+        let (message_id, _) = items[*current].clone();
+        (*chat_id, message_id, *current, items.len())
+    };
+    window.set_open_chat_pinned_id(message_id.to_string().into());
+    let preview = {
+        let state = PINNED_STATE.lock().unwrap();
+        state.1.get(index).map(|(_, preview)| preview.clone()).unwrap_or_default()
+    };
+    window.set_open_chat_pinned_preview(preview.into());
+    window.set_open_chat_pinned_index(index as i32 + 1);
+    window.set_open_chat_pinned_total(total as i32);
+    fire(app, UiCommand::JumpToMessage { chat_id, message_id });
+}
+
+/// Keep a date separator only on the first message of each day.
+fn annotate_dates(items: &mut [MessageItem]) {
+    let mut last_key = String::new();
+    for item in items.iter_mut() {
+        item.show_date = item.date_key.as_str() != last_key && !item.date_key.is_empty();
+        if !item.date_key.is_empty() {
+            last_key = item.date_key.to_string();
+        }
+    }
+}
+
+/// Recompute separators after any row was rebuilt from a raw message (new/sent/reaction).
+/// Without this, every such row gets a full "Today" label again.
+fn reannotate_open_chat_dates(window: &AppWindow) {
+    let model = window.get_open_chat_messages();
+    if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+        reannotate_model_dates(vec_model);
+    }
+}
+
+fn reannotate_model_dates(vec_model: &VecModel<MessageItem>) {
+    let mut last_key = String::new();
+    for i in 0..vec_model.row_count() {
+        let Some(mut item) = vec_model.row_data(i) else { continue };
+        let show = item.date_key.as_str() != last_key && !item.date_key.is_empty();
+        if !item.date_key.is_empty() {
+            last_key = item.date_key.to_string();
+        }
+        if item.show_date != show {
+            item.show_date = show;
+            vec_model.set_row_data(i, item);
+        }
+    }
+}
+
+/// The message list is a non-recycling ScrollView now, so rows are laid out from these
+/// precomputed offsets. This also gives us a reliable total height for scrolling/jumping.
+fn layout_message_rows(items: &mut [MessageItem]) {
+    let mut y = 0;
+    for item in items {
+        item.row_y = y;
+        y += item.row_height;
+    }
+}
+
+fn message_item_height(item: &MessageItem) -> i32 {
+    if item.is_service {
+        return 48;
+    }
+    if item.is_video_note {
+        // 232px circle + 4px top/bottom row padding.
+        return 240;
+    }
+    if item.is_voice || item.is_audio {
+        return 104;
+    }
+    if item.is_document {
+        return 80;
+    }
+    estimated_message_height(
+        &item.text,
+        if item.has_photo {
+            (280.0 * item.photo_aspect).clamp(80.0, 420.0) as i32
+        } else {
+            0
+        },
+        !item.sender_name.is_empty(),
+        !item.reply_preview.is_empty(),
+        !item.reactions_label.is_empty(),
+        item.is_deleted,
+    )
+}
+
+thread_local! {
+    static PENDING_ROW_HEIGHTS: std::cell::RefCell<HashMap<String, i32>> =
+        std::cell::RefCell::new(HashMap::new());
+    static ROW_MEASURE_SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MEASURED_ROWS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    static FORCE_BOTTOM_AFTER_MEASURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_PREPEND_ANCHOR: std::cell::RefCell<Option<i64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Rows are laid out by Rust (for infinite scrolling), but their real height is measured by
+/// Slint. Batch the reported heights and apply them once per frame: measuring 300 rows on chat
+/// open would otherwise trigger 300 full relayouts.
+fn wire_row_measurement(window: &AppWindow) {
+    let weak = window.as_weak();
+    window.on_row_measured(move |message_id, height| {
+        if std::env::var_os("TG_TRACE_ROWS").is_some() {
+            log::warn!("row_measured id={} height={}", message_id, height);
+        }
+        MEASURED_ROWS.with(|m| {
+            m.borrow_mut().insert(message_id.to_string());
+        });
+        PENDING_ROW_HEIGHTS.with(|p| {
+            p.borrow_mut()
+                .insert(message_id.to_string(), height.round() as i32);
+        });
+        if ROW_MEASURE_SCHEDULED.with(|s| s.replace(true)) {
+            return;
+        }
+        let weak = weak.clone();
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            ROW_MEASURE_SCHEDULED.with(|s| s.set(false));
+            if let Some(window) = weak.upgrade() {
+                apply_measured_heights(&window);
+            }
+        });
+    });
+}
+
+/// Wait until every row of the freshly opened chat has been measured, then apply the final
+/// offsets, scroll to the bottom and only then hide the loading overlay. This keeps the first
+/// visible frame stable instead of letting rows jump as measurements arrive.
+fn finalize_initial_chat(window: &AppWindow, attempt: u32) {
+    let total = window.get_open_chat_messages().row_count();
+    let measured = MEASURED_ROWS.with(|m| m.borrow().len());
+    if total > 0 && measured < total && attempt < 40 {
+        let weak = window.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            if let Some(window) = weak.upgrade() {
+                finalize_initial_chat(&window, attempt + 1);
+            }
+        });
+        return;
+    }
+    apply_measured_heights(window);
+    let token = window.get_open_chat_scroll_token() + 1;
+    window.set_open_chat_scroll_token(token);
+    window.set_messages_loading(false);
+    // The composer used to require an extra click (and the TextInput had no hit area);
+    // focusing it as soon as the chat is ready makes typing work immediately.
+}
+
+fn apply_measured_heights(window: &AppWindow) {
+    let pending = PENDING_ROW_HEIGHTS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    if pending.is_empty() {
+        return;
+    }
+    let model = window.get_open_chat_messages();
+    let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() else { return };
+    let mut changed = false;
+    for i in 0..vec_model.row_count() {
+        let Some(mut item) = vec_model.row_data(i) else { continue };
+        let Some(height) = pending.get(item.message_id.as_str()).copied() else { continue };
+        if (item.row_height - height).abs() > 1 {
+            item.row_height = height.max(1);
+            vec_model.set_row_data(i, item);
+            changed = true;
+        }
+    }
+    if changed {
+        relayout_message_model(vec_model);
+    }
+    let anchor = PENDING_PREPEND_ANCHOR.with(|p| *p.borrow());
+    if let Some(anchor_id) = anchor {
+        if let Some(idx) = find_message_row(vec_model, anchor_id) {
+            let all_above_measured = (0..idx).all(|i| {
+                vec_model
+                    .row_data(i)
+                    .map(|row| {
+                        MEASURED_ROWS.with(|m| m.borrow().contains(row.message_id.as_str()))
+                    })
+                    .unwrap_or(true)
+            });
+            if all_above_measured {
+                if let Some(row) = vec_model.row_data(idx) {
+                    window.set_open_chat_preserve_scroll(row.row_y);
+                }
+                PENDING_PREPEND_ANCHOR.with(|p| *p.borrow_mut() = None);
+            }
+        } else {
+            PENDING_PREPEND_ANCHOR.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    let last_measured = vec_model
+        .row_data(vec_model.row_count().saturating_sub(1))
+        .map(|last| {
+            let id = last.message_id.to_string();
+            MEASURED_ROWS.with(|m| m.borrow().contains(&id))
+        })
+        .unwrap_or(true);
+    let forced = FORCE_BOTTOM_AFTER_MEASURE.get() && last_measured;
+    if forced {
+        FORCE_BOTTOM_AFTER_MEASURE.set(false);
+    }
+    if changed && window.get_chat_follow_bottom() || forced {
+        let token = window.get_open_chat_scroll_token() + 1;
+        window.set_open_chat_scroll_token(token);
+    }
+}
+
+fn relayout_message_model(vec_model: &VecModel<MessageItem>) {
+    let mut y = 0;
+    for i in 0..vec_model.row_count() {
+        if let Some(mut item) = vec_model.row_data(i) {
+            let height = item.row_height;
+            if item.row_y != y {
+                item.row_y = y;
+                vec_model.set_row_data(i, item);
+            }
+            y += height;
+        }
+    }
+}
+
+/// Appended bubbles are created with `reveal = false` so they start invisible, then this
+/// flips the flag a frame later. That property change is what triggers Slint's opacity
+/// animation; setting both in the same frame (or using a Timer inside a repeater) does not
+/// reliably animate.
+fn reveal_message_later(window: &AppWindow, chat_id: i64, message_id: i64) {
+    let weak = window.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(32), move || {
+        let Some(window) = weak.upgrade() else { return };
+        if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
+            return;
+        }
+        let model = window.get_open_chat_messages();
+        if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+            if let Some(idx) = find_message_row(vec_model, message_id) {
+                if let Some(mut item) = vec_model.row_data(idx) {
+                    if !item.reveal {
+                        item.reveal = true;
+                        vec_model.set_row_data(idx, item);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn set_message_media_loading(window: &AppWindow, message_id: i64, loading: bool) {
+    if let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() {
+        set_media_loading_memory(chat_id, message_id, loading);
+    }
+    let model = window.get_open_chat_messages();
+    if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+        if let Some(idx) = find_message_row(vec_model, message_id) {
+            if let Some(mut item) = vec_model.row_data(idx) {
+                item.media_loading = loading;
+                vec_model.set_row_data(idx, item);
+            }
+        }
+    }
+}
+
+fn find_message_row(vec_model: &VecModel<MessageItem>, message_id: i64) -> Option<usize> {
+    let wanted = message_id.to_string();
+    (0..vec_model.row_count()).find(|&i| {
+        vec_model
+            .row_data(i)
+            .map(|m| m.message_id.as_str() == wanted)
+            .unwrap_or(false)
+    })
+}
+
+/// A reaction/edit update rebuilds `MessageItem` from a fresh TDLib message, which only has the
+/// 20px embedded minithumbnail. Keep the sharp preview that is already painted instead of
+/// downgrading the bubble every time the user taps a reaction.
+fn preserve_reply_fields(item: &mut MessageItem, existing: &MessageItem) {
+    if item.reply_preview.is_empty() && !existing.reply_preview.is_empty() {
+        item.reply_preview = existing.reply_preview.clone();
+        item.reply_sender = existing.reply_sender.clone();
+        item.reply_to_message_id = existing.reply_to_message_id.clone();
+        item.row_height = message_item_height(item);
+    }
+}
+
+fn preserve_loaded_photo(item: &mut MessageItem, existing: &MessageItem) {
+    if item.photo_loading && !existing.photo_loading && existing.has_photo {
+        item.photo = existing.photo.clone();
+        item.has_photo = existing.has_photo;
+        item.photo_loading = false;
+    }
+    item.media_loading = existing.media_loading;
+}
+
+fn apply_read_state(window: &AppWindow, read_outbox: i64) {
+    let model = window.get_open_chat_messages();
+    if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() {
+        for i in 0..vec_model.row_count() {
+            if let Some(mut item) = vec_model.row_data(i) {
+                if item.is_outgoing {
+                    let id = item.message_id.parse::<i64>().unwrap_or(i64::MAX);
+                    let read = id <= read_outbox;
+                    if item.is_read != read {
+                        item.is_read = read;
+                        vec_model.set_row_data(i, item);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_auth_step(window: &AppWindow, step: AuthStep) {
+    window.set_status_message("".into());
+    match step {
+        AuthStep::Connecting => window.set_screen(window.global::<Screens>().get_connecting()),
+        AuthStep::WaitPhoneNumber => window.set_screen(window.global::<Screens>().get_wait_phone()),
+        AuthStep::WaitCode { .. } => window.set_screen(window.global::<Screens>().get_wait_code()),
+        AuthStep::WaitPassword { hint } => {
+            window.set_password_hint(hint.into());
+            window.set_screen(window.global::<Screens>().get_wait_password());
+        }
+        AuthStep::Ready => window.set_screen(window.global::<Screens>().get_main()),
+        AuthStep::LoggedOut => window.set_screen(window.global::<Screens>().get_wait_phone()),
+        AuthStep::Error(message) => {
+            window.set_status_message(message.into());
+            window.set_screen(window.global::<Screens>().get_error());
+        }
+    }
+}
+
+fn refresh_chat_model(window: &AppWindow, chats: &SharedChats) {
+    let state = chats.lock().unwrap();
+    if let Some(results) = &state.search_results {
+        let items: Vec<ChatItem> = results.iter().map(row_to_item).collect();
+        window.set_chats(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+        return;
+    }
+    let filter = state.filter.trim().to_lowercase();
+    let mut rows: Vec<&ChatRow> = state
+        .all
+        .iter()
+        .filter(|c| !state.hide_muted || !c.is_muted)
+        .filter(|c| {
+            filter.is_empty()
+                || c.title.to_lowercase().contains(&filter)
+                || c.preview.to_lowercase().contains(&filter)
+        })
+        .collect();
+    // Pinned chats first, preserving TDLib's order inside each group.
+    rows.sort_by_key(|c| !c.is_pinned);
+    let items: Vec<ChatItem> = rows.into_iter().map(row_to_item).collect();
+    window.set_chats(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
+}
+
+fn update_chat_row(window: &AppWindow, item: &ChatItem) -> bool {
+    let model = window.get_chats();
+    if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<ChatItem>>() {
+        if let Some(idx) = (0..vec_model.row_count())
+            .find(|&i| vec_model.row_data(i).map(|c| c.chat_id) == Some(item.chat_id.clone()))
+        {
+            // Rebuild the row: set_row_data can leave the previous avatar texture painted
+            // when the photo changes (same Slint issue as message photos).
+            vec_model.remove(idx);
+            vec_model.insert(idx, item.clone());
+            return true;
+        }
+    }
+    false
+}
+
+fn refresh_chat_row_from_state(window: &AppWindow, chats: &SharedChats, chat_id: i64) {
+    let row = chats
+        .lock()
+        .unwrap()
+        .all
+        .iter()
+        .find(|c| c.chat_id == chat_id)
+        .cloned();
+    if let Some(row) = row {
+        update_chat_row(window, &row_to_item(&row));
+    }
+}
+
+/// Replacing the row makes Slint rebuild the avatar Image. `set_row_data` alone can keep
+/// painting the old minithumbnail texture when the sharp avatar arrives.
+fn replace_chat_row(window: &AppWindow, item: &ChatItem) -> bool {
+    let model = window.get_chats();
+    if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<ChatItem>>() {
+        if let Some(idx) = (0..vec_model.row_count())
+            .find(|&i| vec_model.row_data(i).map(|c| c.chat_id) == Some(item.chat_id.clone()))
+        {
+            vec_model.remove(idx);
+            vec_model.insert(idx, item.clone());
+            return true;
+        }
+    }
+    false
+}
+
+fn move_chat_row(window: &AppWindow, item: &ChatItem) {
+    let model = window.get_chats();
+    if let Some(vec_model) = model.as_any().downcast_ref::<VecModel<ChatItem>>() {
+        if let Some(idx) = (0..vec_model.row_count())
+            .find(|&i| vec_model.row_data(i).map(|c| c.chat_id) == Some(item.chat_id.clone()))
+        {
+            vec_model.remove(idx);
+        }
+        let target = if item.is_pinned {
+            0
+        } else {
+            (0..vec_model.row_count())
+                .take_while(|&i| vec_model.row_data(i).map(|c| c.is_pinned).unwrap_or(false))
+                .count()
+        };
+        vec_model.insert(target.min(vec_model.row_count()), item.clone());
+    }
+}
+
+fn to_chat_row(chat: &telegram::ChatSummary) -> ChatRow {
+    let preview = if chat.last_message_outgoing && !chat.last_message_preview.is_empty() {
+        format!("You: {}", chat.last_message_preview)
+    } else {
+        chat.last_message_preview.clone()
+    };
+    ChatRow {
+        chat_id: chat.id,
+        title: chat.title.clone(),
+        preview,
+        unread_count: chat.unread_count,
+        initial: chat
+            .title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_default(),
+        time_label: platform::timefmt::chat_time(chat.last_message_date),
+        last_message_date: chat.last_message_date,
+        is_muted: chat.is_muted,
+        is_pinned: chat.is_pinned,
+        last_read_outbox: chat.last_read_outbox_message_id,
+        can_send: chat.can_send,
+        can_send_media: chat.can_send_media,
+        is_channel: chat.is_channel,
+        avatar: chat.avatar.clone(),
+        avatar_file_id: chat.avatar_file_id,
+    }
+}
+
+/// Fills fields that a partial TDLib summary may omit (title, preview, time, avatar) from the
+/// row already on screen. This prevents an update/refresh from blanking a painted chat until
+/// the next network round-trip.
+fn merge_chat_row(previous: Option<&ChatRow>, mut row: ChatRow) -> ChatRow {
+    if let Some(prev) = previous {
+        if row.title.trim().is_empty() {
+            row.title = prev.title.clone();
+        }
+        if row.last_message_date == 0 && prev.last_message_date > 0 {
+            row.preview = prev.preview.clone();
+            row.last_message_date = prev.last_message_date;
+            row.time_label = prev.time_label.clone();
+        }
+        let new_avatar_is_tiny = row
+            .avatar
+            .as_ref()
+            .map(|image| image.width <= 32 || image.height <= 32)
+            .unwrap_or(true);
+        if new_avatar_is_tiny {
+            if let Some(prev_avatar) = &prev.avatar {
+                if prev_avatar.width > 32 && prev_avatar.height > 32 {
+                    row.avatar = Some(prev_avatar.clone());
+                }
+            }
+        }
+        if row.avatar_file_id.is_none() {
+            row.avatar_file_id = prev.avatar_file_id;
+        }
+    }
+    if row.title.trim().is_empty() {
+        row.title = "Chat".to_string();
+    }
+    if row.initial.is_empty() {
+        row.initial = row
+            .title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_default();
+    }
+    row
+}
+
+fn row_to_item(row: &ChatRow) -> ChatItem {
+    let avatar_path =
+        platform::files::avatar_cache_dir().join(format!("chat_{}.png", row.chat_id));
+    let cached_sharp = avatar_path
+        .is_file()
+        .then(|| slint::Image::load_from_path(&avatar_path).ok())
+        .flatten();
+    let avatar = cached_sharp
+        .clone()
+        .or_else(|| row.avatar.as_ref().map(to_slint_image));
+    ChatItem {
+        chat_id: row.chat_id.to_string().into(),
+        title: row.title.clone().into(),
+        preview: row.preview.clone().into(),
+        unread_count: row.unread_count,
+        initial: row.initial.clone().into(),
+        time_label: row.time_label.clone().into(),
+        is_muted: row.is_muted,
+        is_pinned: row.is_pinned,
+        last_read_outbox: row.last_read_outbox.to_string().into(),
+        can_send: row.can_send,
+        can_send_media: row.can_send_media,
+        is_channel: row.is_channel,
+        has_avatar: avatar.is_some(),
+        avatar_loading: row.avatar_file_id.is_some() && cached_sharp.is_none(),
+        avatar: avatar.unwrap_or_default(),
+    }
+}
+
+fn to_message_item(
+    message: &telegram::Message,
+    chat_title: &str,
+    read_outbox: i64,
+    is_channel: bool,
+    auto_download: bool,
+    load_media: bool,
+) -> MessageItem {
+    // Channel posts look like incoming messages (left, no ticks), even when we are the author.
+    let outgoing = message.is_outgoing && !is_channel;
+    let numeric_sender = message
+        .sender_name
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-');
+    let sender_name = if outgoing
+        || is_channel
+        || message.sender_name == chat_title
+        || numeric_sender
+    {
+        String::new()
+    } else {
+        message.sender_name.clone()
+    };
+    let has_sender = !sender_name.is_empty();
+    let cached = if load_media {
+        cached_message_photo(message.chat_id, message.id)
+    } else {
+        None
+    };
+    let cached_thumb = if load_media {
+        cached_message_thumb(message.chat_id, message.id)
+    } else {
+        None
+    };
+    let mut hydrated = message.clone();
+    if let Some(image) = &cached {
+        hydrated.photo = Some(image.clone());
+    }
+    if !load_media {
+        hydrated.photo = None;
+    }
+    let has_cached_thumb = cached_thumb.is_some();
+    // Aspect of the image TDLib knows about (minithumbnail or cached full preview). The
+    // ~320px thumbnail shown in the bubble has the same aspect, so one value serves both.
+    let photo_aspect = hydrated
+        .photo
+        .as_ref()
+        .filter(|img| img.width > 0)
+        .map(|img| img.height as f32 / img.width as f32)
+        .unwrap_or(0.0);
+    let photo = cached_thumb
+        .or_else(|| hydrated.photo.as_ref().map(to_slint_image));
+    let service_text = if message.is_service {
+        if sender_name.is_empty() {
+            message.service_text.clone()
+        } else {
+            format!("{} {}", sender_name, message.service_text)
+        }
+    } else {
+        String::new()
+    };
+
+    MessageItem {
+        message_id: message.id.to_string().into(),
+        sender_name: sender_name.into(),
+        text: message.text.clone().into(),
+        text_columns: text_max_columns(&message.text),
+        is_outgoing: outgoing,
+        time_label: platform::timefmt::message_time(message.date_unix).into(),
+        is_read: outgoing && message.id <= read_outbox,
+        sending: if outgoing {
+            message.sending_state.clone().into()
+        } else {
+            slint::SharedString::default()
+        },
+        views_label: format_views(message.views).into(),
+        reply_sender: message.reply_sender.clone().into(),
+        reply_preview: message.reply_preview.clone().into(),
+        reply_to_message_id: message
+            .reply_to_message_id
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+            .into(),
+        has_photo: photo.is_some(),
+        photo: photo.unwrap_or_default(),
+        photo_aspect,
+        photo_file_id: message.photo_file_id.unwrap_or(0),
+        media_file_id: message.media_file_id.unwrap_or(0),
+        media_kind: message.media_kind.clone().into(),
+        file_name: message.file_name.clone().into(),
+        media_size_label: format_file_size(message.media_size).into(),
+        media_progress: if message.download_completed {
+            1.0
+        } else if message.media_size > 0 {
+            (message.downloaded_size as f64 / message.media_size as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        },
+        media_progress_label: if message.download_completed {
+            "Cached".into()
+        } else if message.downloaded_size > 0 && message.media_size > 0 {
+            format!(
+                "{:.0}% · {}",
+                message.downloaded_size as f64 / message.media_size as f64 * 100.0,
+                format_file_size(message.downloaded_size)
+            )
+            .into()
+        } else {
+            slint::SharedString::default()
+        },
+        media_cached: message.download_completed,
+        local_path: message.local_path.clone().into(),
+        is_service: message.is_service,
+        service_text: service_text.into(),
+        is_voice: message.is_voice,
+        is_video_note: message.is_video_note,
+        is_audio: message.is_audio,
+        is_document: message.is_document,
+        media_duration_label: platform::timefmt::duration_label(message.duration_secs).into(),
+        waveform: waveform_model(message.waveform.clone()),
+        inline_active: false,
+        inline_playing: false,
+        inline_progress: 0.0,
+        inline_time_label: slint::SharedString::default(),
+        inline_frame: slint::Image::default(),
+        inline_has_frame: false,
+        media_loading: is_media_loading(message.chat_id, message.id),
+        reactions_label: message.reactions_label.clone().into(),
+        chosen_reaction: message.chosen_reaction.clone().into(),
+        is_deleted: message.is_deleted,
+        date_key: platform::timefmt::day_key(message.date_unix).into(),
+        date_label: platform::timefmt::date_label(message.date_unix).into(),
+        show_date: false,
+        // The spinner is a small corner badge in the UI, so it can stay visible while the
+        // minithumbnail is shown underneath instead of hiding the preview.
+        photo_loading: cached.is_none()
+            && !has_cached_thumb
+            && auto_download
+            && hydrated.thumb_file_id.is_some(),
+        row_height: message_row_height(&hydrated, has_sender),
+        row_y: 0,
+        reveal: true,
+    }
+}
+
+/// Widest physical line of a message in rough screen columns; used to size the bubble so the
+/// text area matches the height estimate.
+fn text_max_columns(text: &str) -> i32 {
+    text.split('\n')
+        .map(|line| line.chars().map(display_columns).sum::<i32>())
+        .max()
+        .unwrap_or(0)
+}
+
+fn estimated_message_height(
+    text: &str,
+    photo_height: i32,
+    has_sender: bool,
+    has_reply: bool,
+    has_reactions: bool,
+    deleted: bool,
+) -> i32 {
+    let has_photo = photo_height > 0;
+    // Deliberately generous: Slint wraps text at a slightly different width than a simple
+    // character count predicts, especially for Cyrillic, emoji and long URLs. Extra padding
+    // is much better than a cut-off last line or a bubble overlapping the next one.
+    // Bubble width is now capped at 520px (minus 24px padding ≈ 496px of text, ~68-70
+    // characters at this font). The old 48 was far too conservative and made long messages
+    // reserve hundreds of pixels of empty space in a wide window.
+    let columns_per_line = if has_photo { 36 } else { 68 };
+    let mut lines = 0i32;
+    for line in text.split('\n') {
+        let width: i32 = line.chars().map(display_columns).sum();
+        lines += ((width + columns_per_line - 1) / columns_per_line).max(1);
+    }
+    if text.is_empty() {
+        lines = 0;
+    }
+    let mut height = 36 + lines * 19;
+    if has_sender {
+        height += 16;
+    }
+    if has_reply {
+        height += 40;
+    }
+    if has_photo {
+        height += photo_height + 14;
+    }
+    if has_reactions {
+        height += 28;
+    }
+    if deleted {
+        height += 20;
+    }
+    height.clamp(52, 1600) + 18
+}
+
+/// Rough on-screen column width of a character: emoji and CJK glyphs are about twice as wide
+/// as Latin letters at the same font size, so counting them as one column underestimates the
+/// number of wrapped lines.
+fn display_columns(c: char) -> i32 {
+    let cp = c as u32;
+    let wide = cp >= 0x1F000
+        || (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE30..=0xFE4F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp);
+    if wide {
+        2
+    } else {
+        1
+    }
+}
+
+/// Height the in-bubble photo will occupy for a 280px-wide content area; mirrors the Slint
+/// side (`height: width * photo_height / photo_width`, capped at 420px).
+fn photo_box_height(photo: Option<&crate::cache::images::DecodedImage>) -> i32 {
+    match photo {
+        Some(img) if img.width > 0 => {
+            let aspect = img.height as f32 / img.width as f32;
+            (280.0 * aspect).clamp(80.0, 420.0) as i32
+        }
+        Some(_) => 170,
+        None => 0,
+    }
+}
+
+fn message_row_height(message: &telegram::Message, has_sender: bool) -> i32 {
+    if message.is_service {
+        return 48 + if message.reply_preview.is_empty() { 0 } else { 40 };
+    }
+    if message.is_video_note {
+        // Video notes render as a bare 232px circle with no bubble or sender/time band.
+        return 240;
+    }
+    if message.is_voice || message.is_audio {
+        return 104 + if message.reply_preview.is_empty() { 0 } else { 40 };
+    }
+    if message.is_document {
+        return 80 + if message.reply_preview.is_empty() { 0 } else { 40 };
+    }
+    estimated_message_height(
+        &message.text,
+        photo_box_height(message.photo.as_ref()),
+        has_sender,
+        !message.reply_preview.is_empty(),
+        !message.reactions_label.is_empty(),
+        message.is_deleted,
+    )
+}
+
+fn format_views(views: i64) -> String {
+    if views <= 0 {
+        return String::new();
+    }
+    if views >= 1_000_000 {
+        format!("{:.1}M views", views as f64 / 1_000_000.0)
+    } else if views >= 1_000 {
+        format!("{:.1}K views", views as f64 / 1_000.0)
+    } else {
+        format!("{views} views")
+    }
+}
+
+/// Apply one TDLib `updateFile` snapshot to every visible row using that file.
+fn apply_file_progress(
+    window: &AppWindow,
+    file_id: i32,
+    downloaded: i64,
+    total: i64,
+    completed: bool,
+    active: bool,
+    path: &str,
+) {
+    let model = window.get_open_chat_messages();
+    let Some(vec_model) = model.as_any().downcast_ref::<VecModel<MessageItem>>() else { return };
+    let chat_id = window.get_open_chat_id().parse::<i64>().ok();
+    for i in 0..vec_model.row_count() {
+        let Some(mut item) = vec_model.row_data(i) else { continue };
+        if item.media_file_id != file_id && item.photo_file_id != file_id {
+            continue;
+        }
+        let message_id = item.message_id.parse::<i64>().ok();
+        // Auto-cache is silent: only show progress when this row was opened manually, or when
+        // it finally completes (then just the small Cached state).
+        let manual = chat_id
+            .zip(message_id)
+            .map(|(chat_id, message_id)| is_media_loading(chat_id, message_id))
+            .unwrap_or(false);
+        if !manual && !completed {
+            continue;
+        }
+        if item.media_cached && !completed {
+            continue;
+        }
+        item.media_loading = if completed { false } else { active || downloaded > 0 || total > 0 };
+        item.media_cached = completed;
+        item.media_progress = if completed {
+            1.0
+        } else if total > 0 {
+            (downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        item.media_progress_label = if completed {
+            "Cached".into()
+        } else if !active && downloaded == 0 {
+            "Queued...".into()
+        } else if total > 0 {
+            format!("{:.0}%", item.media_progress * 100.0).into()
+        } else {
+            "Downloading...".into()
+        };
+        if completed {
+            if !path.is_empty() {
+                item.local_path = path.into();
+            }
+            if let Ok(message_id) = item.message_id.parse::<i64>() {
+                set_message_media_loading(window, message_id, false);
+            }
+        }
+        vec_model.set_row_data(i, item);
+        log::debug!(
+            "file progress file={file_id} completed={completed} active={active} pct={:.0}",
+            (downloaded as f64 / total.max(1) as f64) * 100.0
+        );
+    }
+}
+
+fn format_file_size(bytes: i64) -> String {
+    if bytes <= 0 {
+        return String::new();
+    }
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn cached_message_thumb(chat_id: i64, message_id: i64) -> Option<slint::Image> {
+    let path = platform::files::thumb_cache_dir().join(format!("{chat_id}_{message_id}.png"));
+    if path.is_file() {
+        slint::Image::load_from_path(&path).ok()
+    } else {
+        None
+    }
+}
+
+fn to_slint_image(image: &DecodedImage) -> slint::Image {
+    rgba_image(&image.rgba8, image.width, image.height)
+}
+
+fn rgba_image(rgba8: &[u8], width: u32, height: u32) -> slint::Image {
+    let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        rgba8, width, height,
+    );
+    slint::Image::from_rgba8(buffer)
+}
+
+
+
+
+

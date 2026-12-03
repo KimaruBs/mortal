@@ -1,0 +1,219 @@
+﻿import { Spinner, ListView } from "std-widgets.slint";
+import { AppButton } from "widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct ProfileMediaRow {
+    title: string,
+    subtitle: string,
+    kind: string,
+}
+
+export struct ProfileChatRow {
+    chat_id: string,
+    title: string,
+    subtitle: string,
+    initial: string,
+}
+
+export component ProfileView inherits Rectangle {
+    in property <bool> loading: false;
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <string> username: "";
+    in property <string> bio: "";
+    in property <string> id_text: "";
+    in property <string> initial: "";
+    in property <image> avatar;
+    in property <bool> has_avatar: false;
+    in property <bool> is_pinned: false;
+    in property <string> phone: "";
+    in property <string> members_label: "";
+    in property <string> online_label: "";
+    in property <string> kind_label: "";
+    in property <[ProfileMediaRow]> media_items: [];
+    in property <bool> media_loading: false;
+    in property <[ProfileChatRow]> chat_items: [];
+    in property <bool> chat_loading: false;
+    callback pin_toggled(bool);
+    callback tab_changed(int);
+    callback chat_clicked(string);
+    callback closed();
+
+    in-out property <int> tab: 0;
+    changed title => { tab = 0; }
+
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            AppButton { text: "<"; width: 32px; clicked => { closed(); } }
+            Text { text: "Profile"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                height: 88px;
+                width: 88px;
+                border-radius: 44px;
+                background: Theme.divider;
+                clip: true;
+
+                if has_avatar: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: avatar;
+                    image-fit: cover;
+                }
+                if !has_avatar: Text {
+                    text: initial == "" ? "?" : initial;
+                    color: Theme.text;
+                    font-size: 32px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: 100%;
+                    height: 100%;
+                }
+            }
+        }
+
+        if loading: HorizontalLayout {
+            spacing: 10px;
+            alignment: center;
+            Spinner { width: 22px; height: 22px; }
+            Text { text: "Loading profile\u{2026}"; color: Theme.text-muted; vertical-alignment: center; }
+        }
+
+        Text { text: title; color: Theme.text; font-size: 21px; font-weight: 700; horizontal-alignment: center; }
+        if subtitle != "": Text { text: subtitle; color: Theme.text-muted; font-size: 12px; horizontal-alignment: center; }
+        if username != "": Text { text: "@" + username; color: Theme.accent; font-size: 13px; horizontal-alignment: center; }
+
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: center;
+            AppButton { text: "Info"; compact: true; primary: tab == 0; clicked => { tab = 0; tab_changed(0); } }
+            AppButton { text: "Media"; compact: true; primary: tab == 1; clicked => { tab = 1; tab_changed(1); } }
+            AppButton { text: "Files"; compact: true; primary: tab == 2; clicked => { tab = 2; tab_changed(2); } }
+            AppButton { text: "Voice"; compact: true; primary: tab == 3; clicked => { tab = 3; tab_changed(3); } }
+            AppButton { text: "Links"; compact: true; primary: tab == 4; clicked => { tab = 4; tab_changed(4); } }
+            AppButton { text: "Chats"; compact: true; primary: tab == 5; clicked => { tab = 5; tab_changed(5); } }
+        }
+
+        Rectangle { height: 1px; background: Theme.divider; }
+
+        if tab == 0: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                if kind_label != "": Text { text: kind_label; color: Theme.text-muted; font-size: 12px; }
+                if online_label != "": Text { text: online_label; color: Theme.accent; font-size: 12px; }
+                if members_label != "": Text { text: members_label; color: Theme.text-muted; font-size: 12px; }
+            }
+            if phone != "": Text { text: "Phone: " + phone; color: Theme.text-muted; font-size: 13px; }
+            if id_text != "": Text { text: "ID: " + id_text; color: Theme.text-muted; font-size: 12px; }
+            Text { text: "About"; color: Theme.text; font-size: 14px; font-weight: 600; }
+            Text {
+                text: bio == "" ? "No bio." : bio;
+                color: Theme.text-muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+
+        if tab >= 1 && tab <= 4: Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            if media_loading: Rectangle {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Spinner { width: 24px; height: 24px; }
+                    Text { text: "Loading shared media\u{2026}"; color: Theme.text-muted; horizontal-alignment: center; }
+                }
+            }
+            if !media_loading && media_items.length == 0: Text {
+                text: "Nothing here yet.";
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+            if !media_loading: ListView {
+                width: 100%;
+                height: 100%;
+                for item in media_items: Rectangle {
+                    height: 46px;
+                    width: 100%;
+                    border-radius: 6px;
+                    background: media-row.has-hover ? Theme.hover : transparent;
+                    media-row := TouchArea { width: 100%; height: 100%; }
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 1px;
+                        Text { text: item.title; color: Theme.text; font-size: 13px; width: 100%; wrap: no-wrap; overflow: elide; }
+                        Text { text: item.subtitle; color: Theme.text-muted; font-size: 11px; width: 100%; wrap: no-wrap; overflow: elide; }
+                    }
+                }
+            }
+        }
+
+        if tab == 5: Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            if chat_loading: Rectangle {
+                width: 100%;
+                height: 100%;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Spinner { width: 24px; height: 24px; }
+                    Text { text: "Loading shared chats\u{2026}"; color: Theme.text-muted; horizontal-alignment: center; }
+                }
+            }
+            if !chat_loading && chat_items.length == 0: Text {
+                text: "No shared chats.";
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+            if !chat_loading: ListView {
+                width: 100%;
+                height: 100%;
+                for item in chat_items: Rectangle {
+                    height: 46px;
+                    width: 100%;
+                    border-radius: 6px;
+                    background: chat-row.has-hover ? Theme.hover : transparent;
+                    chat-row := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { chat_clicked(item.chat_id); }
+                    }
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 1px;
+                        Text { text: item.title; color: Theme.text; font-size: 13px; width: 100%; wrap: no-wrap; overflow: elide; }
+                        Text { text: item.subtitle; color: Theme.text-muted; font-size: 11px; width: 100%; wrap: no-wrap; overflow: elide; }
+                    }
+                }
+            }
+        }
+
+        AppButton {
+            text: is_pinned ? "Unpin chat" : "Pin chat";
+            primary: !is_pinned;
+            clicked => { pin_toggled(!is_pinned); }
+        }
+    }
+}

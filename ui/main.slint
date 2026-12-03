@@ -1,0 +1,710 @@
+﻿import { LineEdit, Spinner } from "std-widgets.slint";
+import { AppButton } from "widgets.slint";
+import { Theme } from "theme.slint";
+import { ChatListView, ChatItem } from "chats.slint";
+import { ConversationView, MessageItem } from "conversation.slint";
+import { SettingsView } from "settings.slint";
+import { ProfileView, ProfileMediaRow, ProfileChatRow } from "profile.slint";
+import { ArchiveView, ArchivedItem } from "archive.slint";
+import { PlayerView } from "player.slint";
+import { SessionsView, SessionItem } from "sessions.slint";
+
+export { ChatItem, MessageItem, ArchivedItem, SessionItem }
+export { Theme }
+
+// What the window is currently showing. Kept as plain strings rather than an enum because
+// Slint's exported enums are clunkier to set from the Rust side for this many one-off states.
+export global Screens {
+    out property <string> connecting: "connecting";
+    out property <string> wait-phone: "wait-phone";
+    out property <string> wait-code: "wait-code";
+    out property <string> wait-password: "wait-password";
+    out property <string> main: "main";
+    out property <string> error: "error";
+}
+
+export component AppWindow inherits Window {
+    title: "Mortal";
+    preferred-width: 980px;
+    preferred-height: 680px;
+    background: Theme.bg;
+
+    in property <string> screen: Screens.connecting;
+    in-out property <string> status_message: "";
+
+    in-out property <string> phone_input: "";
+    in-out property <string> code_input: "";
+    in-out property <string> password_input: "";
+    in property <string> password_hint: "";
+
+    in-out property <string> chat_search: "";
+    in-out property <int> chat_list_reset_token: 0;
+    in property <[ChatItem]> chats: [];
+    in property <bool> chats_loading: false;
+    in property <string> open_chat_id: "";
+    in property <string> open_chat_title: "";
+    in property <string> open_chat_status: "";
+    in property <string> open_chat_pinned_id: "";
+    in property <string> open_chat_pinned_preview: "";
+    in-out property <int> open_chat_pinned_index: 0;
+    in-out property <int> open_chat_pinned_total: 0;
+    in property <string> open_chat_initial: "";
+    in property <bool> open_chat_has_avatar: false;
+    in property <image> open_chat_avatar;
+    in property <string> open_chat_read_outbox: "";
+    in property <bool> open_chat_can_send: true;
+    in property <bool> open_chat_can_send_media: true;
+    in property <bool> open_chat_is_channel: false;
+    in property <[MessageItem]> open_chat_messages: [];
+    in property <bool> messages_loading: false;
+    in-out property <bool> chat_search_visible: false;
+    in-out property <string> chat_search_query: "";
+    in property <[MessageItem]> chat_search_results: [];
+    in property <bool> chat_search_loading: false;
+
+    // Forward-to picker.
+    in-out property <bool> forward_picker_visible: false;
+    in-out property <string> forward_query: "";
+    in property <[ChatItem]> forward_items: [];
+    in property <string> forward_message_id: "";
+    in-out property <int> open_chat_scroll_token: 0;
+    in-out property <int> open_chat_preserve_scroll: 0;
+    in-out property <int> open_chat_jump_index: -1;
+    in-out property <bool> chat_follow_bottom: true;
+    in-out property <string> draft_text: "";
+    in-out property <string> editing_message_id: "";
+    in-out property <string> reply_to_id: "";
+    in property <string> reply_preview: "";
+
+    in-out property <bool> notifications_enabled: true;
+    in-out property <bool> notification_sound: true;
+    in-out property <bool> auto_download_media: true;
+    in-out property <bool> hide_muted_chats: false;
+    in-out property <bool> archive_keep_forever: true;
+    in-out property <int> theme_mode: 0;
+    in property <string> app_version: "";
+    in property <string> data_folder: "";
+
+    // In-app media player.
+    in-out property <bool> player_visible: false;
+    in-out property <bool> player_playing: false;
+    in-out property <bool> player_loading: false;
+    in-out property <bool> player_has_video: true;
+    in-out property <string> player_title: "";
+    in property <image> player_frame;
+    in-out property <float> player_position: 0;
+    in-out property <int> player_duration: 0;
+    in-out property <int> player_volume: 80;
+    in-out property <bool> player_compact: false;
+    in-out property <bool> player_video_note: false;
+    callback player_toggle();
+    callback player_seek(float);
+    callback player_seek_commit(float);
+    callback player_close();
+    callback player_volume_changed(int);
+    callback inline_toggle(string);
+    callback inline_seek(string, float);
+    callback inline_stop();
+    callback load_newer_messages();
+
+    in property <bool> showing_settings: false;
+
+    // Full-size image viewer.
+    in property <bool> viewer_visible: false;
+    in property <bool> viewer_loading: false;
+    in property <image> viewer_image;
+    // Which message the open viewer belongs to; late full-size downloads for another photo
+    // must never replace what the user is looking at.
+    in property <string> viewer_message_id: "";
+
+    // Profile panel.
+    in property <bool> profile_visible: false;
+    in property <bool> profile_loading: false;
+    in property <string> profile_title: "";
+    in property <string> profile_subtitle: "";
+    in property <string> profile_username: "";
+    in property <string> profile_bio: "";
+    in property <string> profile_id: "";
+    in property <string> profile_initial: "";
+    in property <image> profile_avatar;
+    in property <bool> profile_has_avatar: false;
+    in property <bool> profile_is_pinned: false;
+    in-out property <string> profile_phone: "";
+    in-out property <string> profile_members: "";
+    in-out property <string> profile_online: "";
+    in-out property <string> profile_kind: "";
+    in-out property <string> profile_user_id: "";
+    in-out property <[ProfileMediaRow]> profile_media_items: [];
+    in-out property <bool> profile_media_loading: false;
+    in-out property <[ProfileChatRow]> profile_chat_items: [];
+    in-out property <bool> profile_chat_loading: false;
+
+    // Deleted-message archive.
+    in property <bool> archive_visible: false;
+    in property <bool> archive_loading: false;
+    in property <[ArchivedItem]> archive_items: [];
+    in property <bool> sessions_visible: false;
+    in property <bool> sessions_loading: false;
+    in property <[SessionItem]> sessions_items: [];
+
+    callback submit_phone();
+    callback submit_code();
+    callback submit_password();
+    callback chat_search_changed(string);
+    callback open_chat(string);
+    callback close_chat();
+    callback send_message();
+    callback attach_clicked();
+    callback load_older_messages();
+    callback open_settings();
+    callback close_settings();
+    callback notifications_changed(bool);
+    callback notification_sound_changed(bool);
+    callback auto_download_media_changed(bool);
+    callback hide_muted_chats_changed(bool);
+    callback archive_keep_forever_changed(bool);
+    callback theme_changed(int);
+    callback clear_cache();
+    callback open_sessions();
+    callback close_sessions();
+    callback terminate_session(string);
+    callback open_data_folder();
+    callback log_out();
+    callback image_clicked(string, int);
+    callback media_clicked(string);
+    callback message_edit(string);
+    callback message_delete(string);
+    callback message_reply(string);
+    callback message_copy(string);
+    callback message_jump(string);
+    callback message_download(string);
+    callback message_forward(string);
+    callback message_reaction(string, string);
+    callback forward_query_changed(string);
+    callback forward_target(string);
+    callback close_forward();
+    callback dismiss_status();
+    callback message_search_changed(string);
+    callback message_search_result(string);
+    callback close_message_search();
+    callback cancel_reply();
+    callback pinned_clicked();
+    callback pinned_prev();
+    callback pinned_next();
+    callback cancel_edit();
+    callback close_viewer();
+    callback profile_clicked();
+    callback close_profile();
+    callback profile_pin_toggled(bool);
+    callback profile_tab_changed(int);
+    callback profile_chat_clicked(string);
+    callback load_more_chats();
+    callback chat_visible_range(int, int);
+    callback open_archive();
+    callback close_archive();
+    callback refresh_archive();
+    callback archive_open_media(int);
+    // Forwarded from ConversationView: real measured height of a message row.
+    callback row_measured(string, length);
+
+    if screen == Screens.connecting: Rectangle {
+        Text {
+            text: "Connecting\u{2026}";
+            color: Theme.text;
+            font-size: 18px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: 100%;
+            height: 100%;
+        }
+    }
+
+    if screen == Screens.wait-phone: Rectangle {
+        VerticalLayout {
+            alignment: center;
+            padding: 40px;
+            spacing: 12px;
+            max-width: 340px;
+            x: (parent.width - self.width) / 2;
+
+            Text { text: "Sign in to Telegram"; color: Theme.text; font-size: 20px; font-weight: 700; }
+            Text { text: "Enter your phone number, with country code (e.g. +15551234567)"; color: Theme.text-muted; wrap: word-wrap; }
+            LineEdit {
+                text <=> phone_input;
+                placeholder-text: "+15551234567";
+                accepted => { submit_phone(); }
+            }
+            AppButton { text: "Continue"; clicked => { submit_phone(); } }
+            if status_message != "": Text { text: status_message; color: Theme.danger; wrap: word-wrap; }
+        }
+    }
+
+    if screen == Screens.wait-code: Rectangle {
+        VerticalLayout {
+            alignment: center;
+            padding: 40px;
+            spacing: 12px;
+            max-width: 340px;
+            x: (parent.width - self.width) / 2;
+
+            Text { text: "Enter the code"; color: Theme.text; font-size: 20px; font-weight: 700; }
+            Text { text: "Telegram just sent you a login code."; color: Theme.text-muted; wrap: word-wrap; }
+            LineEdit {
+                text <=> code_input;
+                placeholder-text: "12345";
+                accepted => { submit_code(); }
+            }
+            AppButton { text: "Continue"; clicked => { submit_code(); } }
+            if status_message != "": Text { text: status_message; color: Theme.danger; wrap: word-wrap; }
+        }
+    }
+
+    if screen == Screens.wait-password: Rectangle {
+        VerticalLayout {
+            alignment: center;
+            padding: 40px;
+            spacing: 12px;
+            max-width: 340px;
+            x: (parent.width - self.width) / 2;
+
+            Text { text: "Two-step verification"; color: Theme.text; font-size: 20px; font-weight: 700; }
+            if password_hint != "": Text { text: "Hint: \{password_hint}"; color: Theme.text-muted; wrap: word-wrap; }
+            LineEdit {
+                text <=> password_input;
+                placeholder-text: "Password";
+                input-type: password;
+                accepted => { submit_password(); }
+            }
+            AppButton { text: "Continue"; clicked => { submit_password(); } }
+            if status_message != "": Text { text: status_message; color: Theme.danger; wrap: word-wrap; }
+        }
+    }
+
+    if screen == Screens.error: Rectangle {
+        Text {
+            text: status_message == "" ? "Something went wrong." : status_message;
+            color: Theme.danger;
+            font-size: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: 100%;
+            height: 100%;
+            wrap: word-wrap;
+        }
+    }
+
+    if screen == Screens.main: HorizontalLayout {
+        Rectangle {
+            width: 340px;
+            background: Theme.sidebar;
+            VerticalLayout {
+                Rectangle {
+                    height: 52px;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text { text: "Chats"; color: Theme.text; font-size: 19px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                        AppButton { text: "\u{2261}"; width: 36px; clicked => { open_settings(); } }
+                    }
+                }
+
+                Rectangle {
+                    height: 44px;
+                    HorizontalLayout {
+                        padding: 6px;
+                        LineEdit {
+                            placeholder-text: "Search chats";
+                            text <=> chat_search;
+                            edited(text) => { chat_search_changed(text); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 26px;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: chat_search == "" ? "Recent chats" : "Search results";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    ChatListView {
+                        width: 100%;
+                        height: 100%;
+                        chats: chats;
+                        reset_token: root.chat_list_reset_token;
+                        selected_chat_id: open_chat_id;
+                        chat_clicked(id) => { open_chat(id); }
+                        load_more => { root.load_more_chats(); }
+                        visible_range(start, end) => { root.chat_visible_range(start, end); }
+                    }
+
+                    // Never cover rows that are already painted. The full-list overlay is only
+                    // for the genuine first load with no cached summaries yet.
+                    if chats_loading && chats.length == 0: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: Theme.overlay;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            Spinner { width: 34px; height: 34px; }
+                            Text { text: "Loading chats\u{2026}"; color: Theme.text; horizontal-alignment: center; }
+                        }
+                    }
+                }
+            }
+        }
+
+        if open_chat_id != "": ConversationView {
+            horizontal-stretch: 1;
+            chat_title: open_chat_title;
+            chat_status: open_chat_status;
+            pinned_message_id: open_chat_pinned_id;
+            pinned_preview: open_chat_pinned_preview;
+            pinned_index: open_chat_pinned_index;
+            pinned_total: open_chat_pinned_total;
+            follow_bottom <=> root.chat_follow_bottom;
+            jump_index <=> root.open_chat_jump_index;
+            chat_initial: open_chat_initial;
+            has_chat_avatar: open_chat_has_avatar;
+            chat_avatar: open_chat_avatar;
+            messages: open_chat_messages;
+            messages_loading: messages_loading;
+            search_visible <=> root.chat_search_visible;
+            search_query <=> root.chat_search_query;
+            search_results: root.chat_search_results;
+            search_loading: root.chat_search_loading;
+            can_send: open_chat_can_send;
+            can_send_media: open_chat_can_send_media;
+            editing: editing_message_id != "";
+            reply_preview: root.reply_preview;
+            scroll_token <=> open_chat_scroll_token;
+            preserve_scroll <=> open_chat_preserve_scroll;
+            draft_text <=> draft_text;
+            send_clicked => { send_message(); }
+            attach_clicked => { attach_clicked(); }
+            profile_clicked => { root.profile_clicked(); }
+            image_clicked(id, file_id) => { root.image_clicked(id, file_id); }
+            media_clicked(id) => { root.media_clicked(id); }
+            inline_toggle(id) => { root.inline_toggle(id); }
+            inline_seek(id, fraction) => { root.inline_seek(id, fraction); }
+            scrolled_away => { root.inline_stop(); }
+            scrolled_near_bottom => { root.load_newer_messages(); }
+            edit_requested(id) => { root.message_edit(id); }
+            delete_requested(id) => { root.message_delete(id); }
+            reply_requested(id) => { root.message_reply(id); }
+            copy_requested(id) => { root.message_copy(id); }
+            reply_jump(id) => { root.message_jump(id); }
+            download_requested(id) => { root.message_download(id); }
+            forward_requested(id) => { root.message_forward(id); }
+            reaction_requested(id, emoji) => { root.message_reaction(id, emoji); }
+            search_changed(query) => { root.message_search_changed(query); }
+            search_result_clicked(id) => { root.message_search_result(id); }
+            close_search => { root.close_message_search(); }
+            cancel_reply => { root.cancel_reply(); }
+            pinned_clicked => { root.pinned_clicked(); }
+            pinned_prev => { root.pinned_prev(); }
+            pinned_next => { root.pinned_next(); }
+            cancel_edit => { root.cancel_edit(); }
+            scrolled_near_top => { load_older_messages(); }
+            row_measured(id, height) => { root.row_measured(id, height); }
+            closed => { close_chat(); }
+        }
+
+        if !showing_settings && open_chat_id == "": Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.bg;
+            Text {
+                text: "Select a chat";
+                color: Theme.text-muted;
+                font-size: 16px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+        }
+    }
+
+    // Settings as a centered, compact window instead of replacing the whole right pane.
+    Rectangle {
+        visible: showing_settings;
+        opacity: showing_settings ? 1 : 0;
+        animate opacity { duration: 140ms; }
+        width: 100%;
+        height: 100%;
+        background: Theme.overlay;
+
+        Rectangle {
+            width: min(parent.width - 80px, 620px);
+            height: min(parent.height - 80px, 560px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Theme.divider;
+            clip: true;
+
+            SettingsView {
+                width: 100%;
+                height: 100%;
+                notifications_enabled <=> root.notifications_enabled;
+                notification_sound <=> root.notification_sound;
+                auto_download_media <=> root.auto_download_media;
+                hide_muted_chats <=> root.hide_muted_chats;
+                archive_keep_forever <=> root.archive_keep_forever;
+                theme_mode: root.theme_mode;
+                version: app_version;
+                data_folder: data_folder;
+                notifications_changed(enabled) => { root.notifications_changed(enabled); }
+                notification_sound_changed(enabled) => { root.notification_sound_changed(enabled); }
+                auto_download_media_changed(enabled) => { root.auto_download_media_changed(enabled); }
+                hide_muted_chats_changed(hidden) => { root.hide_muted_chats_changed(hidden); }
+                archive_keep_forever_changed(keep) => { root.archive_keep_forever_changed(keep); }
+                theme_changed(mode) => { root.theme_changed(mode); }
+                clear_cache => { root.clear_cache(); }
+                open_sessions => { root.open_sessions(); }
+                open_archive => { root.open_archive(); }
+                open_data_folder => { root.open_data_folder(); }
+                closed => { close_settings(); }
+                log_out_clicked => { log_out(); }
+            }
+        }
+    }
+
+    // Small non-blocking status toast for forwarding / reaction errors.
+    if screen == Screens.main && status_message != "": Rectangle {
+        width: min(parent.width - 80px, 420px);
+        height: 40px;
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 54px;
+        border-radius: 10px;
+        background: Theme.sidebar;
+        border-width: 1px;
+        border-color: Theme.divider;
+
+        Text {
+            text: status_message;
+            color: Theme.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            width: 100%;
+            height: 100%;
+            overflow: elide;
+        }
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { dismiss_status(); }
+        }
+    }
+
+    // Profile panel.
+    Rectangle {
+        visible: profile_visible;
+        opacity: profile_visible ? 1 : 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.overlay;
+        animate opacity { duration: 160ms; }
+
+        ProfileView {
+            width: 440px;
+            height: min(parent.height - 60px, 640px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            loading: profile_loading;
+            title: profile_title;
+            subtitle: profile_subtitle;
+            username: profile_username;
+            bio: profile_bio;
+            id_text: profile_id;
+            initial: profile_initial;
+            avatar: profile_avatar;
+            has_avatar: profile_has_avatar;
+            is_pinned: profile_is_pinned;
+            phone: profile_phone;
+            members_label: profile_members;
+            online_label: profile_online;
+            kind_label: profile_kind;
+            media_items: profile_media_items;
+            media_loading: profile_media_loading;
+            chat_items: profile_chat_items;
+            chat_loading: profile_chat_loading;
+            pin_toggled(pinned) => { root.profile_pin_toggled(pinned); }
+            tab_changed(tab) => { root.profile_tab_changed(tab); }
+            chat_clicked(id) => { root.profile_chat_clicked(id); }
+            closed => { close_profile(); }
+        }
+    }
+
+    // Forward-to picker.
+    if forward_picker_visible: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.overlay;
+
+        Rectangle {
+            width: min(parent.width - 60px, 430px);
+            height: min(parent.height - 80px, 540px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: Theme.sidebar;
+            border-width: 1px;
+            border-color: Theme.divider;
+
+            VerticalLayout {
+                Rectangle {
+                    height: 46px;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text { text: "Forward message"; color: Theme.text; font-size: 16px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                        AppButton { text: "Close"; compact: true; clicked => { close_forward(); } }
+                    }
+                }
+                Rectangle {
+                    height: 42px;
+                    HorizontalLayout {
+                        padding: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Search chats";
+                            text <=> root.forward_query;
+                            edited(text) => { root.forward_query_changed(text); }
+                        }
+                    }
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    ChatListView {
+                        width: 100%;
+                        height: 100%;
+                        chats: root.forward_items;
+                        selected_chat_id: "";
+                        reset_token: 0;
+                        chat_clicked(id) => { root.forward_target(id); }
+                        load_more => { }
+                        visible_range(start, end) => { }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active sessions.
+    if sessions_visible: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+
+        SessionsView {
+            width: 100%;
+            height: 100%;
+            items: sessions_items;
+            loading: sessions_loading;
+            closed => { close_sessions(); }
+            terminate(id) => { root.terminate_session(id); }
+        }
+    }
+
+    // Deleted-message archive.
+    Rectangle {
+        visible: archive_visible;
+        opacity: archive_visible ? 1 : 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+        animate opacity { duration: 160ms; }
+
+        ArchiveView {
+            width: 100%;
+            height: 100%;
+            items: archive_items;
+            loading: archive_loading;
+            closed => { close_archive(); }
+            refresh => { refresh_archive(); }
+            open_media(index) => { root.archive_open_media(index); }
+        }
+    }
+
+    // Full-size image viewer.
+    Rectangle {
+        visible: viewer_visible;
+        opacity: viewer_visible ? 1 : 0;
+        width: 100%;
+        height: 100%;
+        background: Theme.overlay;
+        animate opacity { duration: 160ms; }
+
+        Image {
+            x: 40px;
+            y: 60px;
+            width: parent.width - 80px;
+            height: parent.height - 120px;
+            source: viewer_image;
+            image-fit: contain;
+        }
+
+        if viewer_loading: Rectangle {
+            width: 178px;
+            height: 34px;
+            border-radius: 17px;
+            background: #cc101820;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 52px;
+
+            HorizontalLayout {
+                alignment: center;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                Spinner { width: 16px; height: 16px; }
+                Text {
+                    text: "Loading full size\u{2026}";
+                    color: Theme.text;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        AppButton {
+            text: "Close";
+            x: parent.width - 100px;
+            y: 12px;
+            width: 80px;
+            clicked => { close_viewer(); }
+        }
+    }
+
+
+    if player_visible: PlayerView {
+        width: 100%;
+        height: 100%;
+        title: player_title;
+        frame: player_frame;
+        has_video: player_has_video;
+        playing: player_playing;
+        loading: player_loading;
+        position: player_position;
+        duration: player_duration;
+        volume: player_volume;
+        compact: player_compact;
+        video_note: player_video_note;
+        toggle => { root.player_toggle(); }
+        seek(value) => { root.player_seek(value); }
+        seek_commit(value) => { root.player_seek_commit(value); }
+        close => { root.player_close(); }
+        volume_changed(value) => { root.player_volume_changed(value); }
+    }
+}

@@ -1,0 +1,1121 @@
+﻿import { ScrollView, ListView, LineEdit, Spinner } from "std-widgets.slint";
+import { AppButton, IconButton } from "widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct MessageItem {
+    message_id: string,
+    sender_name: string,
+    text: string,
+    text_columns: int,
+    is_outgoing: bool,
+    time_label: string,
+    is_read: bool,
+    sending: string,
+    views_label: string,
+    reply_sender: string,
+    reply_preview: string,
+    reply_to_message_id: string,
+    has_photo: bool,
+    photo: image,
+    photo_aspect: float,
+    photo_file_id: int,
+    media_file_id: int,
+    media_kind: string,
+    file_name: string,
+    media_size_label: string,
+    media_progress: float,
+    media_progress_label: string,
+    media_cached: bool,
+    local_path: string,
+    is_service: bool,
+    service_text: string,
+    is_voice: bool,
+    is_video_note: bool,
+    is_audio: bool,
+    is_document: bool,
+    media_duration_label: string,
+    waveform: [int],
+    inline_active: bool,
+    inline_playing: bool,
+    inline_progress: float,
+    inline_time_label: string,
+    inline_frame: image,
+    inline_has_frame: bool,
+    media_loading: bool,
+    reactions_label: string,
+    chosen_reaction: string,
+    is_deleted: bool,
+    date_key: string,
+    date_label: string,
+    show_date: bool,
+    photo_loading: bool,
+    row_height: int,
+    row_y: int,
+    reveal: bool,
+}
+
+export component ConversationView inherits Rectangle {
+    in property <string> chat_title: "";
+    in property <string> chat_status: "";
+    in property <string> pinned_message_id: "";
+    in property <string> pinned_preview: "";
+    in property <int> pinned_index: 0;
+    in property <int> pinned_total: 0;
+    in property <string> chat_initial: "";
+    in property <bool> has_chat_avatar: false;
+    in property <image> chat_avatar;
+    in property <[MessageItem]> messages;
+    in property <bool> messages_loading: false;
+    in property <bool> can_send: true;
+    in property <bool> can_send_media: true;
+    in property <bool> editing: false;
+    in-out property <bool> search_visible: false;
+    in-out property <string> search_query: "";
+    in property <[MessageItem]> search_results: [];
+    in property <bool> search_loading: false;
+    in property <string> reply_preview: "";
+    in-out property <string> draft_text: "";
+    in-out property <int> scroll_token: 0;
+    in-out property <int> preserve_scroll: 0;
+    in-out property <bool> follow_bottom: true;
+    callback send_clicked();
+    callback attach_clicked();
+    callback profile_clicked();
+    callback image_clicked(string, int);
+    callback media_clicked(string);
+    callback inline_toggle(string);
+    callback inline_seek(string, float);
+    callback scrolled_away();
+    callback scrolled_near_bottom();
+    callback edit_requested(string);
+    callback delete_requested(string);
+    callback reply_requested(string);
+    callback copy_requested(string);
+    callback reply_jump(string);
+    callback download_requested(string);
+    callback forward_requested(string);
+    callback reaction_requested(string, string);
+    callback cancel_reply();
+    callback search_changed(string);
+    callback search_result_clicked(string);
+    callback close_search();
+    callback pinned_clicked();
+    callback pinned_prev();
+    callback pinned_next();
+    callback cancel_edit();
+    callback scrolled_near_top();
+    // Slint reports the real laid-out height of each row; Rust uses it for row offsets and
+    // total scroll height instead of guessing wrapped-line counts.
+    callback row_measured(string, length);
+    callback closed();
+
+    background: Theme.bg;
+
+    changed scroll_token => {
+        follow_bottom = true;
+        list.content-x = 0px;
+        list.content-y = -max(0px, list.content-height - list.visible-height);
+    }
+
+    changed preserve_scroll => {
+        if (preserve_scroll != 0) {
+            list.content-y -= preserve_scroll * 1px;
+            preserve_scroll = 0;
+        }
+    }
+
+    in-out property <int> jump_index: -1;
+    changed jump_index => {
+        if (jump_index >= 0 && jump_index < messages.length) {
+            list.content-x = 0px;
+            list.content-y = -max(0px, messages[jump_index].row_y * 1px - 40px);
+        }
+        jump_index = -1;
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 56px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 10px;
+                IconButton {
+                    icon: "back";
+                    clicked => { closed(); }
+                }
+
+                TouchArea {
+                    width: 250px;
+                    height: 40px;
+                    clicked => { profile_clicked(); }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            border-radius: 19px;
+                            background: Theme.divider;
+                            clip: true;
+                            if has_chat_avatar: Image {
+                                width: 100%;
+                                height: 100%;
+                                source: chat_avatar;
+                                image-fit: cover;
+                            }
+                            if !has_chat_avatar: Text {
+                                text: chat_initial == "" ? "?" : chat_initial;
+                                color: Theme.text;
+                                font-size: 16px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: 100%;
+                                height: 100%;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: chat_title;
+                                color: Theme.text;
+                                font-size: 16px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            if chat_status != "": Text {
+                                text: chat_status;
+                                color: Theme.accent;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+                IconButton {
+                    icon: "search";
+                    clicked => { root.search_visible = !root.search_visible; if (!root.search_visible) { root.close_search(); } }
+                }
+            }
+        }
+
+        if search_visible: Rectangle {
+            height: 40px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "Search in chat";
+                    text <=> search_query;
+                    edited(text) => { search_changed(text); }
+                }
+                AppButton { text: "Close"; compact: true; clicked => { search_visible = false; close_search(); } }
+            }
+        }
+
+        if pinned_preview != "": Rectangle {
+            height: 34px;
+            background: Theme.header;
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { pinned_clicked(); }
+            }
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                Text { text: "PIN"; color: Theme.accent; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                Text {
+                    text: pinned_preview;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    wrap: no-wrap;
+                }
+                if pinned_total > 1: AppButton {
+                    text: "<";
+                    compact: true;
+                    width: 26px;
+                    clicked => { pinned_prev(); }
+                }
+                if pinned_total > 1: Text {
+                    text: pinned_index + "/" + pinned_total;
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                if pinned_total > 1: AppButton {
+                    text: ">";
+                    compact: true;
+                    width: 26px;
+                    clicked => { pinned_next(); }
+                }
+            }
+        }
+
+        // In-chat search results occupy their own strip and push the conversation down,
+        // instead of floating over it with transparent rows.
+        if search_visible && search_query != "": Rectangle {
+            width: 100%;
+            height: min(320px, root.height * 0.45);
+            background: Theme.bg;
+            border-width: 1px;
+            border-color: Theme.divider;
+            clip: true;
+
+            if search_loading: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: Theme.overlay;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Spinner { width: 26px; height: 26px; }
+                    Text { text: "Searching Telegram\u{2026}"; color: Theme.text; horizontal-alignment: center; }
+                }
+            }
+
+            if !search_loading && search_results.length == 0 && search_query != "": Text {
+                text: "No messages found.";
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+
+            ListView {
+                width: 100%;
+                height: 100%;
+                for item in search_results: Rectangle {
+                    height: 52px;
+                    width: 100%;
+                    clip: true;
+                    background: result-hover.has-hover ? Theme.hover : transparent;
+                    result-hover := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { search_result_clicked(item.message_id); }
+                    }
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+                        Text { text: item.sender_name == "" ? "Message" : item.sender_name; color: Theme.accent; font-size: 11px; width: 100%; wrap: no-wrap; overflow: elide; }
+                        Text { text: item.text; color: Theme.text; font-size: 13px; width: 100%; wrap: no-wrap; overflow: elide; }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            // Fade the whole conversation in once the initial measurement pass is done.
+            opacity: messages_loading ? 0.0 : 1.0;
+            animate opacity { duration: 160ms; easing: ease-out; }
+
+            list := ScrollView {
+                width: 100%;
+                height: 100%;
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                // Never let a wide row define the horizontal content size. Rows are bound to
+                // the visible viewport below, so content always scrolls vertically only.
+                content-width: list.visible-width;
+                content-height: messages.length > 0
+                    ? (messages[messages.length - 1].row_y + messages[messages.length - 1].row_height) * 1px
+                    : 0px;
+
+                // Infinite scroll towards older history: content-y is 0 at the top.
+                scrolled => {
+                    follow_bottom = list.content-height + list.content-y - list.visible-height < 200px;
+                    if (messages.length > 0 && list.content-y > -600px) {
+                        scrolled_near_top();
+                    }
+                    scrolled_away();
+                    if (list.content-height + list.content-y - list.visible-height < 320px) {
+                        scrolled_near_bottom();
+                    }
+                }
+
+                Rectangle {
+                    width: list.visible-width;
+                    height: messages.length > 0
+                        ? (messages[messages.length - 1].row_y + messages[messages.length - 1].row_height) * 1px
+                        : 0px;
+                    clip: true;
+                    for item in messages: Rectangle {
+                    y: item.row_y * 1px;
+                    // The real height of the rendered content; reported back to Rust below.
+                    height: row_stack.preferred-height;
+                    width: 100%;
+                    clip: true;
+                    changed height => { root.row_measured(item.message_id, self.height); }
+
+                    // New rows fade in instead of popping in abruptly. `reveal` starts false
+                    // only for freshly appended messages; Rust flips it one frame later so
+                    // this property animation runs. Older rows are always true.
+                    opacity: item.reveal ? 1.0 : 0.0;
+                    animate opacity { duration: 170ms; easing: ease-out; }
+
+                    row_stack := VerticalLayout {
+                    width: 100%;
+                    spacing: 0px;
+
+                    if item.show_date: Rectangle {
+                        height: 30px;
+                        width: 100%;
+                        Text {
+                            text: item.date_label;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
+                        }
+                    }
+
+                    if item.is_service: Rectangle {
+                        width: 100%;
+                        height: 34px;
+                        Text {
+                            text: item.service_text;
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            width: 100%;
+                            height: 100%;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if !item.is_service: HorizontalLayout {
+                        // The custom scrollbar overlays the last 12px on the right. Keep a
+                        // matching gutter so outgoing bubbles never run under it or touch the
+                        // window edge.
+                        padding-left: 4px;
+                        padding-right: 14px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        alignment: item.is_outgoing ? end : start;
+
+                        Rectangle {
+                            // Video notes are not bubbles: a single transparent square that
+                            // contains the circular video. Everything else keeps the compact
+                            // intrinsic-width bubble.
+                            property <length> note-size: max(180px, min(232px, parent.width - 24px));
+                            height: item.is_video_note ? self.note-size : bubble_content.preferred-height;
+                            width: item.is_video_note
+                                ? self.note-size
+                                : item.is_voice
+                                    ? min(parent.width - 24px, 300px,
+                                          max(228px, 60px + item.waveform.length * 6px))
+                                    : item.is_audio
+                                        ? min(parent.width - 24px, 300px,
+                                              max(240px, 60px + max(180px, min(220px, item.text.character-count * 7px))))
+                                        : item.is_document
+                                            ? min(parent.width - 24px, 320px,
+                                                  108px + max(72px, min(200px, item.file_name.character-count * 7px)))
+                                            : item.has_photo
+                                                ? min(parent.width - 24px, 296px)
+                                                : min(parent.width - 24px, 520px,
+                                              max(84px,
+                                                  max(item.text_columns * 7px + 24px,
+                                                      (item.views_label.character-count + item.time_label.character-count + 4) * 6px + 26px)));
+                            border-radius: item.is_video_note ? 0px : 14px;
+                            background: item.is_video_note
+                                ? transparent
+                                : (item.is_outgoing
+                                    ? (bubble-hover.has-hover ? Theme.bubble-out-hover : Theme.bubble-out)
+                                    : (bubble-hover.has-hover ? Theme.hover : Theme.bubble-in));
+                            animate background { duration: 120ms; }
+                            clip: true;
+
+                            bubble-hover := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                pointer-event(pe) => {
+                                    if (pe.kind == PointerEventKind.down
+                                        && pe.button == PointerEventButton.right) {
+                                        context-menu.show();
+                                    }
+                                }
+                            }
+
+                            context-menu := PopupWindow {
+                                x: 0px;
+                                y: parent.height;
+                                width: 190px;
+                                height: 306px + (item.media_file_id != 0 ? 34px : 0px);
+
+                                Rectangle {
+                                    border-radius: 10px;
+                                    background: Theme.sidebar;
+                                    border-width: 1px;
+                                    border-color: Theme.divider;
+
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            spacing: 3px;
+                                            AppButton { text: "\u{1F44D}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F44D}"); } }
+                                            AppButton { text: "\u{2764}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{2764}"); } }
+                                            AppButton { text: "\u{1F525}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F525}"); } }
+                                            AppButton { text: "\u{1F602}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F602}"); } }
+                                            AppButton { text: "\u{1F622}"; width: 30px; compact: true; clicked => { context-menu.close(); reaction_requested(item.message_id, "\u{1F622}"); } }
+                                        }
+                                        AppButton { text: "Reply"; clicked => { context-menu.close(); reply_requested(item.message_id); } }
+                                        AppButton { text: "Forward"; clicked => { context-menu.close(); forward_requested(item.message_id); } }
+                                        AppButton { text: "Copy"; clicked => { context-menu.close(); copy_requested(item.message_id); } }
+                                        if item.media_file_id != 0: AppButton { text: "Download"; clicked => { context-menu.close(); download_requested(item.message_id); } }
+                                        if item.is_outgoing: AppButton { text: "Edit"; clicked => { context-menu.close(); edit_requested(item.message_id); } }
+                                        if item.is_outgoing: AppButton { text: "Delete"; clicked => { context-menu.close(); delete_requested(item.message_id); } }
+                                    }
+                                }
+                            }
+
+                            bubble_content := VerticalLayout {
+                                // Video notes are just the circle: no bubble padding at all.
+                                // Other wrappers keep the compact 10px content gutter.
+                                padding-left: item.is_video_note ? 0px : ((item.has_photo) ? 4px : 10px);
+                                padding-right: item.is_video_note ? 0px : ((item.has_photo) ? 4px : 10px);
+                                padding-top: item.is_video_note ? 0px : ((item.has_photo) ? 2px : 4px);
+                                padding-bottom: item.is_video_note ? 0px : 3px;
+                                spacing: item.is_video_note ? 0px : 2px;
+
+                                if item.reply_preview != "" && !item.is_video_note: Rectangle {
+                                    width: 100%;
+                                    height: 34px;
+                                    border-radius: 6px;
+                                    background: item.is_outgoing ? #24506e : Theme.bg;
+                                    clip: true;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle { width: 3px; background: Theme.accent; }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            spacing: 1px;
+                                            width: parent.width - 12px;
+                                            Text {
+                                                text: item.reply_sender;
+                                                color: Theme.accent;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                width: 100%;
+                                                wrap: no-wrap;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: item.reply_preview;
+                                                color: Theme.text-muted;
+                                                font-size: 11px;
+                                                width: 100%;
+                                                wrap: no-wrap;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        clicked => { reply_jump(item.reply_to_message_id); }
+                                    }
+                                }
+
+                                if !item.is_video_note && !item.is_outgoing && item.sender_name != "": Text {
+                                    text: item.sender_name;
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                }
+
+                                if item.is_video_note: Rectangle {
+                                    // The circle itself is the whole row: no bubble background,
+                                    // no padding, no sender/time band.
+                                    width: parent.width;
+                                    height: parent.width;
+                                    border-radius: parent.width / 2;
+                                    clip: true;
+                                    background: Theme.divider;
+                                    Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: item.inline_active && item.inline_has_frame ? item.inline_frame : item.photo;
+                                        image-fit: cover;
+                                    }
+                                    if !item.has_photo && !item.media_loading && !(item.inline_active && !item.inline_has_frame): Text {
+                                        text: "\u{25B6}";
+                                        color: Theme.text-muted;
+                                        font-size: 42px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: 100%;
+                                    }
+                                    Rectangle {
+                                        width: 100%;
+                                        height: 100%;
+                                        background: #22000000;
+                                    }
+                                    if !item.media_loading && !(item.inline_active && !item.inline_has_frame): Rectangle {
+                                        width: 48px;
+                                        height: 48px;
+                                        border-radius: 24px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        background: Theme.accent;
+                                        if !(item.inline_active && item.inline_playing): Path {
+                                            width: 22px;
+                                            height: 22px;
+                                            x: (parent.width - self.width) / 2 + 2px;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            fill: #ffffff;
+                                            stroke-width: 0px;
+                                            commands: "M 8 5 L 19 12 L 8 19 Z";
+                                        }
+                                        if item.inline_active && item.inline_playing: Rectangle {
+                                            width: 5px;
+                                            height: 18px;
+                                            x: (parent.width - 14px) / 2;
+                                            y: (parent.height - 18px) / 2;
+                                            background: #ffffff;
+                                        }
+                                        if item.inline_active && item.inline_playing: Rectangle {
+                                            width: 5px;
+                                            height: 18px;
+                                            x: (parent.width + 4px) / 2;
+                                            y: (parent.height - 18px) / 2;
+                                            background: #ffffff;
+                                        }
+                                    }
+                                    // Thin playback/download progress line, inside the circle.
+                                    Rectangle {
+                                        width: parent.width - 56px;
+                                        height: 3px;
+                                        x: 28px;
+                                        y: parent.height - 16px;
+                                        border-radius: 2px;
+                                        background: #66ffffff;
+                                        Rectangle {
+                                            width: parent.width * (item.media_loading ? item.media_progress : item.inline_progress);
+                                            height: 3px;
+                                            border-radius: 2px;
+                                            background: Theme.accent;
+                                            animate width { duration: 120ms; easing: linear; }
+                                        }
+                                    }
+                                    if item.media_loading || (item.inline_active && !item.inline_has_frame): Rectangle {
+                                        width: 100%;
+                                        height: 100%;
+                                        background: #88000000;
+                                        Spinner {
+                                            width: 34px;
+                                            height: 34px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2 - 12px;
+                                        }
+                                        Text {
+                                            width: 100%;
+                                            y: (parent.height / 2) + 12px;
+                                            text: item.media_loading && item.media_progress_label != ""
+                                                ? item.media_progress_label
+                                                : "Loading\u{2026}";
+                                            color: #ffffff;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                    TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        clicked => { inline_toggle(item.message_id); }
+                                    }
+                                }
+
+                                if item.is_voice || item.is_audio: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: center;
+                                    IconButton {
+                                        icon: item.inline_active && item.inline_playing ? "pause" : "play";
+                                        primary: true;
+                                        width: 32px;
+                                        height: 32px;
+                                        icon-size: 18px;
+                                        clicked => { inline_toggle(item.message_id); }
+                                    }
+                                    Rectangle {
+                                        // Voice width is driven by its waveform; audio by its title.
+                                        // No horizontal-stretch, so the bubble cannot grow to 68% of
+                                        // the row and leave an empty middle/right gutter.
+                                        width: item.is_voice
+                                            ? item.waveform.length * 6px
+                                            : max(180px, min(220px, item.text.character-count * 7px));
+                                        VerticalLayout {
+                                            spacing: 1px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: item.is_voice ? "Voice message" : item.text;
+                                                    color: item.is_outgoing ? Theme.bubble-out-text : Theme.bubble-in-text;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    wrap: no-wrap;
+                                                    overflow: elide;
+                                                }
+                                                if item.media_loading: Spinner {
+                                                    width: 12px;
+                                                    height: 12px;
+                                                }
+                                                Text {
+                                                    text: item.media_loading
+                                                        ? "Preparing\u{2026}"
+                                                        : (item.inline_active ? item.inline_time_label : item.media_duration_label);
+                                                    color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
+                                                    font-size: 10px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            if item.is_voice: Rectangle {
+                                                width: 100%;
+                                                height: 18px;
+                                                HorizontalLayout {
+                                                    spacing: 2px;
+                                                    alignment: center;
+                                                    for amp[i] in item.waveform: Rectangle {
+                                                        width: 4px;
+                                                        height: 3px + amp * 0.5px;
+                                                        border-radius: 1px;
+                                                        background: (i + 0.5) <= item.inline_progress * item.waveform.length
+                                                            ? Theme.accent
+                                                            : #6688a0b8;
+                                                        animate background { duration: 90ms; }
+                                                    }
+                                                }
+                                                TouchArea {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    pointer-event(pe) => {
+                                                        if (pe.kind == PointerEventKind.down
+                                                            || (pe.kind == PointerEventKind.move && self.pressed)) {
+                                                            inline_seek(item.message_id, self.mouse-x / parent.width);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if item.is_audio: Rectangle {
+                                                height: 2px;
+                                                width: 100%;
+                                                border-radius: 1px;
+                                                background: #44000000;
+                                                Rectangle {
+                                                    width: parent.width * item.inline_progress;
+                                                    height: 2px;
+                                                    border-radius: 2px;
+                                                    background: Theme.accent;
+                                                    animate width { duration: 120ms; easing: linear; }
+                                                }
+                                                TouchArea {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    pointer-event(pe) => {
+                                                        if (pe.kind == PointerEventKind.down
+                                                            || (pe.kind == PointerEventKind.move && self.pressed)) {
+                                                            inline_seek(item.message_id, self.mouse-x / parent.width);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if item.is_document: HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 44px;
+                                        height: 44px;
+                                        border-radius: 8px;
+                                        background: item.is_outgoing ? #2b638d : Theme.header;
+                                        IconButton {
+                                            icon: "file";
+                                            width: 44px;
+                                            height: 44px;
+                                            icon-size: 24px;
+                                            clicked => { media_clicked(item.message_id); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        // Same intrinsic text width used by the bubble formula:
+                                        // 44 icon + 8 + text + 8 + 34 action + 20 bubble padding.
+                                        width: max(72px, min(200px, item.file_name.character-count * 7px));
+                                        spacing: 2px;
+                                        vertical-stretch: 1;
+                                        Text {
+                                            text: item.file_name != "" ? item.file_name : "Document";
+                                            color: item.is_outgoing ? Theme.bubble-out-text : Theme.bubble-in-text;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            width: 100%;
+                                            wrap: no-wrap;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: item.media_loading
+                                                ? (item.media_progress_label != "" ? item.media_progress_label : "Queued\u{2026}")
+                                                : (item.media_cached ? "Cached \u{00B7} " + item.media_size_label : item.media_size_label);
+                                            color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
+                                            font-size: 11px;
+                                        }
+                                        if item.media_loading: Rectangle {
+                                            height: 3px;
+                                            width: 100%;
+                                            border-radius: 1px;
+                                            background: #33ffffff;
+                                            Rectangle {
+                                                width: parent.width * item.media_progress;
+                                                height: 3px;
+                                                border-radius: 1px;
+                                                background: Theme.accent;
+                                                animate width { duration: 150ms; easing: linear; }
+                                            }
+                                        }
+                                    }
+                                    if item.media_loading: Spinner {
+                                        width: 26px;
+                                        height: 26px;
+                                    }
+                                    if !item.media_loading: IconButton {
+                                        icon: "download";
+                                        width: 28px;
+                                        height: 28px;
+                                        icon-size: 24px;
+                                        clicked => { download_requested(item.message_id); }
+                                    }
+                                }
+
+                                if item.has_photo && !item.is_video_note: Rectangle {
+                                    width: 100%;
+                                    // Keep the real aspect ratio of the photo/thumbnail instead of
+                                    // squeezing every image into the same 240x170 box.
+                                    height: item.photo_aspect > 0
+                                        ? min(420px, self.width * item.photo_aspect)
+                                        : 170px;
+
+                                    // Two separate Image elements on purpose: Slint's recycled
+                                    // ListView rows otherwise keep painting the old 20px
+                                    // minithumbnail texture after the sharp preview arrives.
+                                    if item.photo_loading: Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: item.photo;
+                                        image-fit: contain;
+                                        opacity: item.media_loading ? 0.45 : 0.72;
+                                        animate opacity { duration: 160ms; }
+                                    }
+                                    if !item.photo_loading: Image {
+                                        width: 100%;
+                                        height: 100%;
+                                        source: item.photo;
+                                        image-fit: contain;
+                                        opacity: item.media_loading ? 0.45 : 1.0;
+                                        animate opacity { duration: 160ms; }
+                                    }
+
+                                    if item.photo_loading: Rectangle {
+                                        x: parent.width - 32px;
+                                        y: 6px;
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        background: #66000000;
+                                        Spinner { width: 24px; height: 24px; }
+                                    }
+
+                                    if item.media_loading: Rectangle {
+                                        width: min(parent.width - 16px, 220px);
+                                        height: 30px;
+                                        x: 8px;
+                                        y: parent.height - 38px;
+                                        border-radius: 15px;
+                                        background: #d9101820;
+                                        clip: true;
+
+                                        VerticalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            padding-top: 4px;
+                                            padding-bottom: 4px;
+                                            spacing: 2px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: "Downloading";
+                                                    color: #ffffff;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                                Text {
+                                                    text: item.media_progress_label != "" ? item.media_progress_label : (item.media_size_label != "" ? item.media_size_label : "\u{2026}");
+                                                    color: #d7e3ee;
+                                                    font-size: 10px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 100%;
+                                                height: 2px;
+                                                border-radius: 1px;
+                                                background: #33ffffff;
+                                                Rectangle {
+                                                    width: parent.width * item.media_progress;
+                                                    height: 2px;
+                                                    border-radius: 1px;
+                                                    background: Theme.accent;
+                                                    animate width { duration: 150ms; easing: linear; }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    TouchArea {
+                                        width: 100%;
+                                        height: 100%;
+                                        clicked => {
+                                            if (item.photo_file_id != 0) {
+                                                image_clicked(item.message_id, item.photo_file_id);
+                                            } else {
+                                                media_clicked(item.message_id);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if item.text != "" && !item.is_voice && !item.is_video_note && !item.is_document && !item.is_audio: Text {
+                                    text: item.text;
+                                    color: item.is_outgoing ? Theme.bubble-out-text : Theme.bubble-in-text;
+                                    font-size: 14px;
+                                    width: 100%;
+                                    wrap: word-wrap;
+                                }
+
+                                if item.is_deleted && !item.is_video_note: Text {
+                                    text: "DELETED";
+                                    color: Theme.danger;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                }
+
+                                if item.reactions_label != "" && !item.is_video_note: Rectangle {
+                                    width: max(item.reactions_label.character-count * 10px + 16px, 46px);
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: item.is_outgoing ? #2b638d : Theme.header;
+                                    Text {
+                                        text: item.reactions_label;
+                                        color: item.is_outgoing ? Theme.bubble-out-text : Theme.text;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: 100%;
+                                    }
+                                }
+
+                                if !item.is_video_note: HorizontalLayout {
+                                    alignment: end;
+                                    spacing: 4px;
+                                    width: 100%;
+                                    if item.views_label != "": Text {
+                                        text: item.views_label;
+                                        color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
+                                        font-size: 9px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: item.time_label;
+                                        color: item.is_outgoing ? Theme.bubble-out-muted : Theme.text-muted;
+                                        font-size: 9px;
+                                        overflow: elide;
+                                    }
+                                    if item.is_outgoing: Text {
+                                        text: item.sending == "pending" ? "\u{2026}" : (item.sending == "failed" ? "!" : (item.is_read ? "\u{2713}\u{2713}" : "\u{2713}"));
+                                        color: item.sending == "failed" ? Theme.danger : (item.is_read ? Theme.bubble-out-read : Theme.bubble-out-muted);
+                                        font-size: 10px;
+                                        font-weight: 700;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+                }
+            }
+
+            // Visible custom scrollbar (Slint's ScrollView scrollbar is hidden by the style).
+            if list.content-height > list.visible-height: Rectangle {
+                width: 5px;
+                height: max(26px, list.visible-height * list.visible-height / list.content-height);
+                x: parent.width - 7px;
+                y: max(0px, (-list.content-y) / list.content-height * list.visible-height);
+                border-radius: 3px;
+                background: Theme.accent;
+                opacity: 0.65;
+            }
+
+            // Clicking/dragging the scrollbar track jumps through history.
+            if list.content-height > list.visible-height: track := TouchArea {
+                x: parent.width - 12px;
+                width: 12px;
+                height: 100%;
+                clicked => {
+                    list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                }
+                moved => {
+                    if (track.pressed) {
+                        list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                    }
+                }
+            }
+
+            if messages_loading: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: Theme.overlay;
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Spinner { width: 34px; height: 34px; }
+                    Text { text: "Loading messages\u{2026}"; color: Theme.text; horizontal-alignment: center; }
+                }
+            }
+        }
+
+        if reply_preview != "": Rectangle {
+            height: 32px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 8px;
+                Rectangle { width: 3px; background: Theme.accent; border-radius: 2px; }
+                Text {
+                    text: reply_preview;
+                    color: Theme.accent;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    // Stretch + min-width:0 lets the layout shrink us so long replies elide
+                    // instead of pushing the Cancel button out of the window.
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+                AppButton { text: "Cancel"; compact: true; clicked => { cancel_reply(); } }
+            }
+        }
+
+        if editing: Rectangle {
+            height: 30px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 8px;
+                Text { text: "Editing message"; color: Theme.accent; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                AppButton { text: "Cancel"; compact: true; clicked => { cancel_edit(); } }
+            }
+        }
+
+        if can_send: Rectangle {
+            // Grows with the draft, up to ~8 lines, so a long message is never cut off.
+            height: composer_row.preferred-height;
+            background: Theme.header;
+            composer_row := HorizontalLayout {
+                padding: 8px;
+                spacing: 8px;
+                if can_send_media: IconButton {
+                    icon: "plus";
+                    clicked => { attach_clicked(); }
+                }
+                // Custom multiline input: the stock TextEdit widget follows the system
+                // palette and disappeared against our dark header. This one has explicit
+                // colors, a visible frame and scrolls internally for long drafts.
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 64px;
+                    border-radius: 10px;
+                    background: Theme.bg;
+                    border-width: 1px;
+                    border-color: Theme.divider;
+                    clip: true;
+
+                    // TextInput directly (no ScrollView): the scroll wrapper was swallowing
+                    // clicks, so the field never received focus. Explicit height gives it a
+                    // real hit area.
+                    composer_input := TextInput {
+                        x: 8px;
+                        y: 6px;
+                        width: parent.width - 16px;
+                        height: parent.height - 12px;
+                        wrap: word-wrap;
+                        single-line: false;
+                        color: Theme.text;
+                        font-size: 14px;
+                        selection-background-color: Theme.accent;
+                        text <=> draft_text;
+                        key-pressed(event) => {
+                            if (event.text == "\u{000a}" && !event.modifiers.shift) {
+                                send_clicked();
+                                // Consume Enter so it does not insert a newline.
+                                return accept;
+                            }
+                            // Let TextInput handle every other key (characters, backspace,
+                            // Shift+Enter, selection shortcuts, ...).
+                            return reject;
+                        }
+                    }
+
+                    if draft_text == "" && !composer_input.has-focus: Text {
+                        x: 10px;
+                        y: 8px;
+                        text: "Message";
+                        color: Theme.text-muted;
+                        font-size: 14px;
+                    }
+                }
+                IconButton {
+                    icon: "send";
+                    primary: true;
+                    width: 42px;
+                    clicked => { send_clicked(); }
+                }
+            }
+        }
+    }
+}
+
+
+
+
+

@@ -1,0 +1,242 @@
+﻿import { ScrollView, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct ChatItem {
+    // string, not int/float: TDLib chat ids for supergroups/channels are 64-bit and routinely
+    // exceed both i32's range and f32's exact-integer range. A decimal string round-trips
+    // exactly; the Rust side parses it back to i64.
+    chat_id: string,
+    title: string,
+    preview: string,
+    unread_count: int,
+    initial: string,
+    time_label: string,
+    is_muted: bool,
+    is_pinned: bool,
+    last_read_outbox: string,
+    can_send: bool,
+    can_send_media: bool,
+    is_channel: bool,
+    has_avatar: bool,
+    avatar_loading: bool,
+    avatar: image,
+}
+
+export component ChatListView inherits Rectangle {
+    in property <[ChatItem]> chats;
+    in property <string> selected_chat_id: "";
+    in-out property <int> reset_token: 0;
+    callback chat_clicked(string);
+    callback load_more();
+    callback visible_range(int, int);
+
+    background: Theme.sidebar;
+
+    property <int> reported_first: -1;
+    property <int> reported_last: -1;
+
+    function report_visible() {
+        if (chats.length == 0) {
+            return;
+        }
+        let first = max(0, round(-list.content-y / 72px));
+        let last = min(chats.length - 1, round((-list.content-y + list.visible-height) / 72px));
+        if (first != reported_first || last != reported_last) {
+            reported_first = first;
+            reported_last = last;
+            visible_range(first, last);
+        }
+    }
+
+    layout_timer := Timer {
+        interval: 120ms;
+        running: false;
+        triggered => {
+            report_visible();
+            self.running = false;
+        }
+    }
+
+    changed reset_token => {
+        list.content-y = 0px;
+        reported_first = -1;
+        reported_last = -1;
+        report_visible();
+        layout_timer.restart();
+    }
+
+    changed chats => {
+        reported_first = -1;
+        reported_last = -1;
+        report_visible();
+        layout_timer.restart();
+    }
+
+    init => {
+        report_visible();
+        layout_timer.restart();
+    }
+
+    list := ScrollView {
+        width: 100%;
+        height: 100%;
+        vertical-scrollbar-policy: always-off;
+        content-height: chats.length * 72px;
+
+        scrolled => {
+            report_visible();
+            if (chats.length > 0 && list.content-height > list.visible-height
+                && list.content-height + list.content-y - list.visible-height < 140px) {
+                load_more();
+            }
+        }
+
+        Rectangle {
+            width: 100%;
+            height: chats.length * 72px;
+
+        for item[index] in chats: Rectangle {
+            y: index * 72px;
+            height: 72px;
+            width: 100%;
+            clip: true;
+            background: item.chat_id == selected_chat_id ? Theme.selected : (hover.has-hover ? Theme.hover : transparent);
+            animate background { duration: 120ms; }
+
+            hover := TouchArea {
+                width: 100%;
+                height: 100%;
+                clicked => { chat_clicked(item.chat_id); }
+            }
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 12px;
+
+                // Avatar: decoded TDLib photo, or the first letter as a fallback.
+                Rectangle {
+                    width: 50px;
+                    height: 50px;
+                    border-radius: 25px;
+                    background: Theme.divider;
+                    clip: true;
+
+                    if item.has_avatar: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: item.avatar;
+                        image-fit: cover;
+                    }
+                    if !item.has_avatar: Text {
+                        text: item.initial == "" ? "?" : item.initial;
+                        color: Theme.text;
+                        font-size: 20px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: 100%;
+                        height: 100%;
+                    }
+                    if item.avatar_loading: Rectangle {
+                        x: 34px;
+                        y: 34px;
+                        width: 14px;
+                        height: 14px;
+                        border-radius: 7px;
+                        background: #cc101820;
+                        Spinner { width: 14px; height: 14px; }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 5px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        if item.is_pinned: Text {
+                            text: "PIN";
+                            color: Theme.accent;
+                            font-size: 9px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: item.title;
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 600;
+                            wrap: no-wrap;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if item.is_muted: Text {
+                            text: "\u{1F507}";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: item.time_label;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: item.preview;
+                            color: Theme.text-muted;
+                            font-size: 13px;
+                            wrap: no-wrap;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if item.unread_count > 0: Rectangle {
+                            width: item.unread_count > 99 ? 34px : 26px;
+                            height: 22px;
+                            border-radius: 11px;
+                            background: Theme.badge;
+
+                            Text {
+                                text: item.unread_count > 99 ? "99+" : item.unread_count;
+                                color: white;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    if list.content-height > list.visible-height: Rectangle {
+        width: 5px;
+        height: max(26px, list.visible-height * list.visible-height / list.content-height);
+        x: parent.width - 7px;
+        y: max(0px, (-list.content-y) / list.content-height * list.visible-height);
+        border-radius: 3px;
+        background: Theme.accent;
+        opacity: 0.65;
+    }
+
+    if list.content-height > list.visible-height: track := TouchArea {
+        x: parent.width - 12px;
+        width: 12px;
+        height: 100%;
+        clicked => {
+            list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+        }
+        moved => {
+            if (track.pressed) {
+                list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+            }
+        }
+    }
+}
+

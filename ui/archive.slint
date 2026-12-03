@@ -1,0 +1,122 @@
+﻿import { ScrollView, Spinner } from "std-widgets.slint";
+import { AppButton } from "widgets.slint";
+import { Theme } from "theme.slint";
+
+export struct ArchivedItem {
+    chat_id: string,
+    message_id: string,
+    chat_title: string,
+    sender_name: string,
+    text: string,
+    time_label: string,
+    has_photo: bool,
+    photo: image,
+    media_path: string,
+    media_kind: string,
+    media_file_id: int,
+    media_aspect: float,
+}
+
+export component ArchiveView inherits Rectangle {
+    in property <[ArchivedItem]> items;
+    in property <bool> loading: false;
+    callback closed();
+    callback refresh();
+    callback open_media(int);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: 56px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                AppButton { text: "<"; width: 32px; clicked => { closed(); } }
+                Text { text: "Deleted messages"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+                AppButton { text: "Refresh"; clicked => { refresh(); } }
+            }
+        }
+
+        if loading: Rectangle {
+            height: 80px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                Spinner { width: 24px; height: 24px; }
+                Text { text: "Loading\u{2026}"; color: Theme.text-muted; vertical-alignment: center; }
+            }
+        }
+
+        if !loading && items.length == 0: Text {
+            text: "No deleted messages saved yet.";
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        // Plain ScrollView + repeater instead of ListView: ListView recycles row components and
+        // Slint can keep the previous texture in a recycled Image, which made archived photos
+        // appear on the wrong rows. The archive is capped at a few hundred entries, so building
+        // the rows once is fine.
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+            for item[index] in items: VerticalLayout {
+                width: 100%;
+                    padding: 10px;
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: item.chat_title; color: Theme.accent; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                        Text { text: item.sender_name; color: Theme.text-muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Text { text: "DELETED"; color: Theme.danger; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                        Text { text: item.time_label; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+                        if item.has_photo || item.media_path != "": AppButton {
+                            text: "Open";
+                            compact: true;
+                            clicked => { open_media(index); }
+                        }
+                    }
+
+                    if item.has_photo: Rectangle {
+                        width: 200px;
+                        // Aspect ratio from the stored preview keeps portrait/landscape photos
+                        // from being squashed into one fixed box.
+                        height: item.media_aspect > 0
+                            ? min(240px, self.width * item.media_aspect)
+                            : 140px;
+                        border-radius: 8px;
+                        clip: true;
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: item.photo;
+                            image-fit: contain;
+                        }
+                        TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            clicked => { open_media(index); }
+                        }
+                    }
+
+                    if item.text != "": Text {
+                        text: item.text;
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { height: 1px; background: Theme.divider; }
+                }
+            }
+        }
+    }
+}
+
+
+

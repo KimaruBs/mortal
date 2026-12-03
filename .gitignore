@@ -1,0 +1,12 @@
+/target
+/dist-linux
+/dist-win
+/mpv-win
+/tdlib/bin
+*.tar.gz
+*.zip
+*.patch
+*.rej
+*.orig
+*.bak
+*.log

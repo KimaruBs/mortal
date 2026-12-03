@@ -1,0 +1,26 @@
+// Shared palette. `mode`: 0 = dark, 1 = light, 2 = midnight.
+// Every UI file imports this global and uses Theme.* instead of hardcoded colors.
+export global Theme {
+    in-out property <int> mode: 0;
+
+    out property <color> bg: mode == 1 ? #f2f4f6 : (mode == 2 ? #0b0f18 : #0e1621);
+    out property <color> sidebar: mode == 1 ? #ffffff : (mode == 2 ? #111827 : #17212b);
+    out property <color> header: mode == 1 ? #ffffff : (mode == 2 ? #111827 : #17212b);
+    out property <color> hover: mode == 1 ? #e9eef3 : (mode == 2 ? #1b2536 : #202b36);
+    out property <color> selected: mode == 1 ? #d7e8fb : (mode == 2 ? #1f3a5f : #2b5278);
+    out property <color> text: mode == 1 ? #111111 : (mode == 2 ? #e8eef7 : #f5f5f5);
+    out property <color> text-muted: mode == 1 ? #707579 : (mode == 2 ? #8fa3bf : #7d8e9e);
+    out property <color> bubble-in: mode == 1 ? #ffffff : (mode == 2 ? #152033 : #182533);
+    out property <color> bubble-out: mode == 1 ? #d9fdd3 : (mode == 2 ? #1f4f7a : #2b5278);
+    out property <color> bubble-out-hover: mode == 1 ? #cff5c8 : (mode == 2 ? #245f90 : #32638f);
+    out property <color> accent: mode == 1 ? #3390ec : (mode == 2 ? #64b5ff : #5eb5f7);
+    out property <color> divider: mode == 1 ? #e5e5e5 : (mode == 2 ? #1f2a3a : #243447);
+    out property <color> input-bg: mode == 1 ? #ffffff : (mode == 2 ? #0f1726 : #1c2733);
+    out property <color> danger: mode == 1 ? #d93025 : #ff453a;
+    out property <color> badge: mode == 1 ? #3390ec : (mode == 2 ? #2f6fa8 : #2b5278);
+    out property <color> bubble-in-text: mode == 1 ? #111111 : #f5f5f5;
+    out property <color> bubble-out-text: mode == 1 ? #0b3d24 : #ffffff;
+    out property <color> bubble-out-muted: mode == 1 ? #4f7a60 : #d7e8fb;
+    out property <color> bubble-out-read: mode == 1 ? #1f7a44 : #9be7ff;
+    out property <color> overlay: mode == 1 ? #66000000 : #aa000000;
+}

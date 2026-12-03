@@ -1,0 +1,64 @@
+import { ListView, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { AppButton } from "widgets.slint";
+
+export struct SessionItem {
+    session_id: string,
+    device: string,
+    location: string,
+    last_active: string,
+    is_current: bool,
+}
+
+export component SessionsView inherits Rectangle {
+    in property <[SessionItem]> items;
+    in property <bool> loading: false;
+    callback closed();
+    callback terminate(string);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        Rectangle {
+            height: 56px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                AppButton { text: "<"; width: 32px; clicked => { closed(); } }
+                Text { text: "Active sessions"; color: Theme.text; font-size: 17px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+        }
+
+        if loading: Rectangle {
+            height: 80px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 10px;
+                Spinner { width: 24px; height: 24px; }
+                Text { text: "Loading sessions\u{2026}"; color: Theme.text-muted; vertical-alignment: center; }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for item in items: Rectangle {
+                height: 76px;
+                width: 100%;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: item.device; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        if item.is_current: Text { text: "THIS DEVICE"; color: Theme.accent; font-size: 10px; font-weight: 700; vertical-alignment: center; }
+                        if !item.is_current: AppButton { text: "Terminate"; compact: true; clicked => { terminate(item.session_id); } }
+                    }
+                    Text { text: item.location; color: Theme.text-muted; font-size: 12px; overflow: elide; }
+                    Text { text: item.last_active; color: Theme.text-muted; font-size: 11px; }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                }
+            }
+        }
+    }
+}

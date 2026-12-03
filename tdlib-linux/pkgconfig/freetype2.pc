@@ -1,0 +1,8 @@
+prefix=${pcfiledir}/..
+includedir=${prefix}/include
+libdir=${prefix}/lib
+Name: FreeType 2
+Description: FreeType font engine
+Version: 26.6.20
+Libs: -L${libdir} -lfreetype
+Cflags: -I${includedir}/freetype2

@@ -1,0 +1,8 @@
+prefix=${pcfiledir}/..
+includedir=${prefix}/include
+libdir=${prefix}/lib
+Name: Fontconfig
+Description: Font configuration library
+Version: 2.18.3
+Libs: -L${libdir} -lfontconfig
+Cflags: -I${includedir}

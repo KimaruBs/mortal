@@ -1,0 +1,150 @@
+﻿import { Switch, ScrollView } from "std-widgets.slint";
+import { AppButton } from "widgets.slint";
+import { Theme } from "theme.slint";
+
+export component SettingsView inherits Rectangle {
+    in-out property <bool> notifications_enabled: true;
+    in-out property <bool> notification_sound: true;
+    in-out property <bool> auto_download_media: true;
+    in-out property <bool> hide_muted_chats: false;
+    in-out property <bool> archive_keep_forever: true;
+    in-out property <int> theme_mode: 0;
+    in property <string> version: "";
+    in property <string> data_folder: "";
+    property <int> tab: 0;
+
+    callback notifications_changed(bool);
+    callback notification_sound_changed(bool);
+    callback auto_download_media_changed(bool);
+    callback hide_muted_chats_changed(bool);
+    callback archive_keep_forever_changed(bool);
+    callback theme_changed(int);
+    callback clear_cache();
+    callback open_sessions();
+    callback open_archive();
+    callback open_data_folder();
+    callback log_out_clicked();
+    callback closed();
+
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        // Header
+        Rectangle {
+            height: 54px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 8px;
+                AppButton { text: "<"; width: 32px; clicked => { closed(); } }
+                Text { text: "Settings"; color: Theme.text; font-size: 18px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+        }
+
+        // Tabs
+        Rectangle {
+            height: 42px;
+            background: Theme.header;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                AppButton { text: "General"; compact: true; horizontal-stretch: 1; clicked => { tab = 0; } }
+                AppButton { text: "Appearance"; compact: true; horizontal-stretch: 1; clicked => { tab = 1; } }
+                AppButton { text: "Data"; compact: true; horizontal-stretch: 1; clicked => { tab = 2; } }
+                AppButton { text: "Account"; compact: true; horizontal-stretch: 1; clicked => { tab = 3; } }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.divider; }
+
+        ScrollView {
+            vertical-stretch: 1;
+            vertical-scrollbar-policy: always-off;
+
+            VerticalLayout {
+                width: 100%;
+                padding: 16px;
+                spacing: 14px;
+
+                if tab == 0: VerticalLayout {
+                    spacing: 14px;
+                    Text { text: "Notifications"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    HorizontalLayout {
+                        Text { text: "Desktop notifications"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch { checked <=> notifications_enabled; toggled => { notifications_changed(notifications_enabled); } }
+                    }
+                    HorizontalLayout {
+                        Text { text: "Notification sound"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch { checked <=> notification_sound; toggled => { notification_sound_changed(notification_sound); } }
+                    }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    Text { text: "Chats and media"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    HorizontalLayout {
+                        Text { text: "Auto-load photo previews"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch { checked <=> auto_download_media; toggled => { auto_download_media_changed(auto_download_media); } }
+                    }
+                    HorizontalLayout {
+                        Text { text: "Hide muted chats"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch { checked <=> hide_muted_chats; toggled => { hide_muted_chats_changed(hide_muted_chats); } }
+                    }
+                    Text {
+                        text: "Messages load automatically while you scroll. Notifications for muted chats, the open chat and your own messages are skipped.";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if tab == 1: VerticalLayout {
+                    spacing: 14px;
+                    Text { text: "Theme"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        AppButton { text: "Dark"; horizontal-stretch: 1; clicked => { theme_changed(0); } }
+                        AppButton { text: "Light"; horizontal-stretch: 1; clicked => { theme_changed(1); } }
+                        AppButton { text: "Midnight"; horizontal-stretch: 1; clicked => { theme_changed(2); } }
+                    }
+                    Text {
+                        text: "The whole interface follows the selected theme: chat list, bubbles, settings, overlays and text contrast.";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if tab == 2: VerticalLayout {
+                    spacing: 14px;
+                    Text { text: "Deleted messages"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    HorizontalLayout {
+                        Text { text: "Keep deleted messages forever"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch { checked <=> archive_keep_forever; toggled => { archive_keep_forever_changed(archive_keep_forever); } }
+                    }
+                    AppButton { text: "Open deleted messages"; clicked => { open_archive(); } }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    Text { text: "Storage"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    Text {
+                        text: "Avatars use up to 64 MB on disk, photo previews 128 MB and the chat list keeps 100 rows. RAM caches are bounded separately.";
+                        color: Theme.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    AppButton { text: "Clear media & chat cache"; clicked => { clear_cache(); } }
+                    Text { text: "Data folder"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    Text { text: data_folder; color: Theme.text-muted; font-size: 12px; wrap: word-wrap; }
+                    AppButton { text: "Open data folder"; clicked => { open_data_folder(); } }
+                }
+
+                if tab == 3: VerticalLayout {
+                    spacing: 14px;
+                    Text { text: "Account"; color: Theme.text; font-size: 14px; font-weight: 700; }
+                    AppButton { text: "Active sessions"; clicked => { open_sessions(); } }
+                    Rectangle { height: 1px; background: Theme.divider; }
+                    Text { text: "Mortal \{version}"; color: Theme.text-muted; font-size: 12px; }
+                    AppButton { text: "Log out & quit"; clicked => { log_out_clicked(); } }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
+}

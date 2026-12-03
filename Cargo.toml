@@ -1,0 +1,71 @@
+﻿[package]
+name = "mortal"
+version = "0.9.19"
+edition = "2021"
+description = "Mortal: a lightweight native Telegram client (Rust + Slint + TDLib)"
+
+[[bin]]
+name = "mortal"
+path = "src/main.rs"
+
+[dependencies]
+# UI
+slint = { version = "1.7", features = ["unstable-winit-030"] }
+
+# Async runtime: one small worker pool for TDLib polling + disk/image work,
+# NOT a thread-per-task soup (see core/app.rs for why).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+
+# Local storage: archive, notes, own settings. TDLib keeps the real message
+# history itself - we do NOT duplicate it here (see storage/database.rs).
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# JSON for TDLib's td_json_client_* protocol (TDLib speaks pure JSON over
+# that interface, no Rust wrapper crate needed, no extra crate drags in a
+# second copy of TDLib's own types).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Image decoding, for the image cache.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+# Small LRU map for the image cache.
+lru = "0.12"
+
+# Logging - cheap, no extra process, just stderr/file in debug builds.
+log = "0.4"
+env_logger = "0.11"
+
+# Local time labels for chat-list and message timestamps.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+# Native file picker for sending photos / GIFs / videos.
+rfd = "0.15"
+
+# Clipboard for copying message text.
+arboard = "3"
+
+# Error types for the TDLib client wrapper.
+thiserror = "1"
+
+# Request/response correlation IDs.
+# (see telegram/client.rs::uuid_v4 - we roll our own instead of pulling this in; kept here
+# commented out in case you'd rather have real UUIDs for debugging/log correlation later)
+# uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+slint-build = "1.7"
+
+[profile.release]
+opt-level = "z"     # size-optimized: this project's whole point is a small footprint
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Cross-compiling to windows-gnu from Linux: the stock windows-targets crate uses
+# `raw-dylib`, which needs the real Windows system DLLs at link time. The vendored copy
+# links the import library shipped in windows_x86_64_gnu instead.
+[patch.crates-io]
+windows-targets = { path = "vendor/windows-targets" }
+windows-targets-048 = { package = "windows-targets", path = "vendor/windows-targets-048" }
