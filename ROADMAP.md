@@ -32,7 +32,7 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [x] Composer input: typing, caret, selection, Ctrl+C/V/X/A, right-click menu
 - [x] Explicit clipboard insertion (text at caret, replaces selection)
 - [x] Ctrl+V image → photo send; file attachment dialog
-- [ ] Full 599 animated emoji set (fetch script exists)
+- [~] Full 599 animated emoji set (fetch script exists); real TDLib custom emoji entities not parsed
 - [ ] Bigger fonts / readable meta everywhere
 - [ ] More animations and interactions (profile links → message, etc.)
 - [x] Full-chat date jump (getChatMessageByDate; 10/50/90% verified; oldest-date search 10–15 s, not cached yet)
@@ -50,10 +50,10 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 
 - [x] Auto-download toggle, cache pruning
 - [x] Settings: unlimited cache, cache cap, messages per page
-- [x] Loading older/newer preserves scroll anchor
+- [~] Loading older/newer preserves per-session anchor; reopen position not exact yet
 - [~] Unlimited cache fully honored after restart
 - [~] RAM: idle 322 MB / chat 338 MB / scroll 351 MB (targets <200/<300 missed, <400 met); profiling TDLib/Slint floor
-- [ ] Bounded TDLib/libmpv memory (mpv idle release pending)
+- [~] TDLib tuned (unload=60, closeChat, optimizeStorage); two idle mpv cores still to unify
 
 ## Builds / release
 

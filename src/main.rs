@@ -11,7 +11,7 @@ mod storage;
 mod telegram;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -22,12 +22,48 @@ use crate::telegram::{AuthStep, MediaKind};
 
 slint::include_modules!();
 
+/// Decoded sharp previews kept in memory, by message. The byte budget is what matters:
+/// a screenful of old photos costs far more than a screenful of stickers, and a fixed
+/// entry count either wastes memory or drops the wrong pictures. Least recently used
+/// entries go first; a chat switch drops the whole cache (see `clear_message_photos`).
+const MESSAGE_PHOTO_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct MessagePhotos {
+    images: HashMap<(i64, i64), DecodedImage>,
+    order: VecDeque<(i64, i64)>,
+    bytes: usize,
+}
+
+impl MessagePhotos {
+    fn get(&mut self, key: (i64, i64)) -> Option<DecodedImage> {
+        let image = self.images.get(&key)?.clone();
+        self.order.retain(|known| *known != key);
+        self.order.push_back(key);
+        Some(image)
+    }
+
+    fn insert(&mut self, key: (i64, i64), image: DecodedImage) {
+        if let Some(old) = self.images.insert(key, image.clone()) {
+            self.bytes = self.bytes.saturating_sub(old.rgba8.len());
+        }
+        self.bytes += image.rgba8.len();
+        self.order.retain(|known| *known != key);
+        self.order.push_back(key);
+        while self.bytes > MESSAGE_PHOTO_BYTES && self.order.len() > 1 {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(image) = self.images.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(image.rgba8.len());
+            }
+        }
+    }
+}
+
 thread_local! {
     /// Sharp previews already delivered to the UI. TDLib's fresh `getMessage` and page
     /// rebuilds only carry the 20px minithumbnail, so this cache keeps the painted image
     /// stable across reactions, edits, jumps and prefetch rewrites.
-    static MESSAGE_PHOTOS: RefCell<HashMap<(i64, i64), DecodedImage>> =
-        RefCell::new(HashMap::new());
+    static MESSAGE_PHOTOS: RefCell<MessagePhotos> = RefCell::new(MessagePhotos::default());
     static MEDIA_LOADS: RefCell<HashSet<(i64, i64)>> = RefCell::new(HashSet::new());
     static THUMB_REQUESTS: RefCell<HashSet<(i64, i64)>> = RefCell::new(HashSet::new());
     /// Per-chat last visible anchor: (message_id, viewport offset, follow_bottom).
@@ -37,18 +73,12 @@ thread_local! {
 }
 
 fn cached_message_photo(chat_id: i64, message_id: i64) -> Option<DecodedImage> {
-    MESSAGE_PHOTOS.with(|cache| cache.borrow().get(&(chat_id, message_id)).cloned())
+    MESSAGE_PHOTOS.with(|cache| cache.borrow_mut().get((chat_id, message_id)))
 }
 
 fn remember_message_photo(chat_id: i64, message_id: i64, image: &DecodedImage) {
     MESSAGE_PHOTOS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // Sharp previews are a convenience cache, not message state. Keep it bounded so a
-        // long chat cannot retain every decoded 320px image for the session.
-        if cache.len() > 32 && !cache.contains_key(&(chat_id, message_id)) {
-            cache.clear();
-        }
-        cache.insert((chat_id, message_id), image.clone());
+        cache.borrow_mut().insert((chat_id, message_id), image.clone());
     });
 }
 
@@ -67,7 +97,7 @@ fn set_media_loading_memory(chat_id: i64, message_id: i64, loading: bool) {
 }
 
 fn clear_message_photos() {
-    MESSAGE_PHOTOS.with(|cache| cache.borrow_mut().clear());
+    MESSAGE_PHOTOS.with(|cache| *cache.borrow_mut() = MessagePhotos::default());
     MEDIA_LOADS.with(|set| set.borrow_mut().clear());
     THUMB_REQUESTS.with(|set| set.borrow_mut().clear());
 }

@@ -17,6 +17,11 @@ export TG_API_HASH=0123456789abcdef0123456789abcdef
 API credentials are created at <https://my.telegram.org>.
 
 
+## Architecture notes
+
+See [ADOPT.md](ADOPT.md) for the selective oxigram audit, adopted image/fetch ideas,
+rejected media/network approaches, and TDLib-vs-UI RSS measurements.
+
 ## Emoji assets
 
 Mortal bundles Telegram Desktop's Apple-style static emoji sheets (GPLv3
