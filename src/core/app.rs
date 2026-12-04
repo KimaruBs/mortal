@@ -230,10 +230,20 @@ impl App {
                                 "setOption",
                                 serde_json::json!({
                                     "name": "message_unload_delay",
-                                    "value": { "@type": "optionValueInteger", "value": 15 }
+                                    "value": { "@type": "optionValueInteger", "value": 60 }
                                 }),
                             )
                             .await;
+                        if let Ok(value) = client_for_ready
+                            .call(
+                                "getOption",
+                                serde_json::json!({ "name": "message_unload_delay" }),
+                                std::time::Duration::from_secs(5),
+                            )
+                            .await
+                        {
+                            log::warn!("TDLib message_unload_delay option: {value}");
+                        }
                         // Keep TDLib's own file cache bounded too: photos/videos otherwise
                         // accumulate in tdlib-files and can easily reach several GB.
                         client_for_ready
@@ -340,6 +350,8 @@ impl App {
                 std::collections::HashMap::new();
             let mut last_newer_load: std::collections::HashMap<i64, std::time::Instant> =
                 std::collections::HashMap::new();
+            let resolved_dates: Arc<Mutex<std::collections::HashMap<(i64, i64), i64>>> =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
             // When TDLib says there is nothing newer, remember the newest loaded id so a user
             // parked at the bottom doesn't hammer getChatHistory on every wheel event. A new
             // message changes the id and automatically re-enables paging.
@@ -433,24 +445,6 @@ impl App {
                                         is_initial_page: true,
                                     })
                                     .await;
-                                {
-                                    let newest = page.last().map(|m| m.date_unix).unwrap_or(0);
-                                    if newest > 0 {
-                                        let messages = messages_api.clone();
-                                        let tx = event_tx.clone();
-                                        tokio::spawn(async move {
-                                            let oldest = messages.oldest_message_date(chat_id, newest).await;
-                                            log::debug!("date range chat {chat_id}: oldest={oldest} newest={newest}");
-                                            let _ = tx
-                                                .send(CoreEvent::ChatDateRange {
-                                                    chat_id,
-                                                    oldest,
-                                                    newest,
-                                                })
-                                                .await;
-                                        });
-                                    }
-                                }
                                 let title = chat_title(&state, chat_id).await;
                                 archive_page(&db, &title, chat_id, &page);
                                 if state.lock().await.auto_download_media() {
@@ -982,20 +976,61 @@ impl App {
                         });
                     }
                     UiCommand::JumpToDate { chat_id, date } => {
-                        let messages_api = messages_api.clone();
-                        let tx = event_tx.clone();
-                        let state = state.clone();
-                        tokio::spawn(async move {
-                            if let Some(target) = messages_api.message_by_date(chat_id, date).await {
-                                if let Ok(page) = messages_api.load_around(chat_id, target.id).await {
-                                    let target_id = target.id;
+                        if let Some(message_id) = resolved_dates.lock().await.get(&(chat_id, date)).copied() {
+                            let messages = messages_api.clone();
+                            let tx = event_tx.clone();
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                if let Ok(page) = messages.load_around(chat_id, message_id).await {
                                     state.lock().await.replace_messages(chat_id, page.clone());
                                     let _ = tx
-                                        .send(CoreEvent::MessageJumped { chat_id, messages: page, target_id })
+                                        .send(CoreEvent::MessageJumped { chat_id, messages: page, target_id: message_id })
                                         .await;
                                 }
-                            }
-                        });
+                            });
+                        } else {
+                            let messages = messages_api.clone();
+                            let tx = event_tx.clone();
+                            let state = state.clone();
+                            let resolved_dates = resolved_dates.clone();
+                            tokio::spawn(async move {
+                                if let Some(target) = messages.message_by_date(chat_id, date).await {
+                                    resolved_dates.lock().await.insert((chat_id, date), target.id);
+                                    if let Ok(page) = messages.load_around(chat_id, target.id).await {
+                                        let target_id = target.id;
+                                        state.lock().await.replace_messages(chat_id, page.clone());
+                                        let _ = tx
+                                            .send(CoreEvent::MessageJumped { chat_id, messages: page, target_id })
+                                            .await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    UiCommand::LoadMessageThumb { chat_id, message_id } => {
+                        let thumb = state
+                            .lock()
+                            .await
+                            .find_message(chat_id, message_id)
+                            .and_then(|m| m.thumb_file_id);
+                        if let Some(file_id) = thumb {
+                            let messages = messages_api.clone();
+                            let tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                match messages.load_photo_thumb(chat_id, message_id, file_id).await {
+                                    Some(image) => {
+                                        let _ = tx
+                                            .send(CoreEvent::MessagePhotoReady { chat_id, message_id, image })
+                                            .await;
+                                    }
+                                    None => {
+                                        let _ = tx
+                                            .send(CoreEvent::MessagePhotoFailed { chat_id, message_id })
+                                            .await;
+                                    }
+                                }
+                            });
+                        }
                     }
                     UiCommand::JumpToMessage { chat_id, message_id } => {
                         let messages = messages_api.clone();

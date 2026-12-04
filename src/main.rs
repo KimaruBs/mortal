@@ -29,6 +29,11 @@ thread_local! {
     static MESSAGE_PHOTOS: RefCell<HashMap<(i64, i64), DecodedImage>> =
         RefCell::new(HashMap::new());
     static MEDIA_LOADS: RefCell<HashSet<(i64, i64)>> = RefCell::new(HashSet::new());
+    static THUMB_REQUESTS: RefCell<HashSet<(i64, i64)>> = RefCell::new(HashSet::new());
+    /// Per-chat last visible anchor: (message_id, viewport offset, follow_bottom).
+    static SCROLL_ANCHORS: RefCell<HashMap<i64, (i64, f32, bool)>> =
+        RefCell::new(HashMap::new());
+    static RESTORE_ANCHOR: RefCell<Option<(i64, i64, f32)>> = RefCell::new(None);
 }
 
 fn cached_message_photo(chat_id: i64, message_id: i64) -> Option<DecodedImage> {
@@ -64,6 +69,7 @@ fn set_media_loading_memory(chat_id: i64, message_id: i64, loading: bool) {
 fn clear_message_photos() {
     MESSAGE_PHOTOS.with(|cache| cache.borrow_mut().clear());
     MEDIA_LOADS.with(|set| set.borrow_mut().clear());
+    THUMB_REQUESTS.with(|set| set.borrow_mut().clear());
 }
 
 fn waveform_model(values: Vec<i32>) -> ModelRc<i32> {
@@ -971,14 +977,21 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
             }
 
             let selected = window.get_chats().iter().find(|c| c.chat_id == chat_id);
+            let previous_chat = window.get_open_chat_id().to_string();
 
             crate::platform::player::inline_stop();
+            if !previous_chat.is_empty() && previous_chat != chat_id.as_str() {
+                if let Ok(previous) = previous_chat.parse::<i64>() {
+                    fire(&app, UiCommand::CloseChat(previous));
+                }
+            }
             window.set_open_chat_id(chat_id.clone());
             window.set_open_chat_title(selected.as_ref().map(|c| c.title.clone()).unwrap_or_default());
             window.set_open_chat_status("".into());
             window.set_open_chat_pinned_id("".into());
             window.set_open_chat_pinned_preview("".into());
             window.set_open_chat_jump_index(-1);
+            window.set_open_chat_jump_offset(40.0);
             window.set_open_chat_initial(selected.as_ref().map(|c| c.initial.clone()).unwrap_or_default());
             window.set_open_chat_has_avatar(selected.as_ref().map(|c| c.has_avatar).unwrap_or(false));
             window.set_open_chat_read_outbox(
@@ -1051,22 +1064,72 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
     });
 
     let weak = window.as_weak();
-    window.on_date_preview(move |date: i32| {
-        if let Some(window) = weak.upgrade() {
-            window.set_open_chat_date_label(
-                platform::timefmt::date_label(date as i64).into(),
-            );
+    window.on_date_preset({
+        let app = rt_app.clone();
+        move |days: i32| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            let date = chrono::Utc::now().timestamp() - (days as i64) * 86_400;
+            fire(&app, UiCommand::JumpToDate { chat_id, date });
         }
     });
 
     let weak = window.as_weak();
-    window.on_date_jump({
+    window.on_row_visible({
         let app = rt_app.clone();
-        move |date: i32| {
+        move |message_id: slint::SharedString| {
             let Some(window) = weak.upgrade() else { return };
             let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
-            fire(&app, UiCommand::JumpToDate { chat_id, date: date as i64 });
+            let Ok(message_id) = message_id.parse::<i64>() else { return };
+            let item = window
+                .get_open_chat_messages()
+                .iter()
+                .find(|m| m.message_id == message_id.to_string().as_str());
+            let Some(item) = item else { return };
+            if !item.has_photo || cached_message_photo(chat_id, message_id).is_some() {
+                return;
+            }
+            let fresh = THUMB_REQUESTS.with(|set| set.borrow_mut().insert((chat_id, message_id)));
+            if fresh {
+                fire(&app, UiCommand::LoadMessageThumb { chat_id, message_id });
+            }
         }
+    });
+
+    let weak = window.as_weak();
+    window.on_row_anchor(move |message_id: slint::SharedString, offset: f32| {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+        let Ok(message_id) = message_id.parse::<i64>() else { return };
+        let follow = window.get_chat_follow_bottom();
+        SCROLL_ANCHORS.with(|anchors| {
+            let mut anchors = anchors.borrow_mut();
+            let entry = anchors.entry(chat_id).or_insert((0, f32::MIN, follow));
+            // Prefer the highest partially visible row (largest non-positive offset).
+            // A fully visible first row is a fallback only when no row starts above the top.
+            if offset <= 0.0 {
+                if entry.0 == 0 || offset > entry.1 {
+                    *entry = (message_id, offset, follow);
+                }
+            } else if entry.0 == 0 {
+                *entry = (message_id, offset, follow);
+            } else {
+                entry.2 = follow;
+            }
+        });
+    });
+
+    let weak = window.as_weak();
+    window.on_scroll_anchor_reset(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+        if window.get_open_chat_messages().row_count() == 0 {
+            return;
+        }
+        let follow = window.get_chat_follow_bottom();
+        SCROLL_ANCHORS.with(|anchors| {
+            anchors.borrow_mut().insert(chat_id, (0, f32::MIN, follow));
+        });
     });
 
     let weak = window.as_weak();
@@ -2447,13 +2510,6 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             window.set_chat_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
             window.set_chat_search_loading(false);
         }
-        CoreEvent::ChatDateRange { chat_id, oldest, newest } => {
-            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
-                window.set_open_chat_oldest_date(oldest as i32);
-                window.set_open_chat_newest_date(newest as i32);
-                window.set_open_chat_date_label(platform::timefmt::date_label(newest).into());
-            }
-        }
         CoreEvent::MessageJumped { chat_id, messages, target_id } => {
             if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
                 return;
@@ -2475,6 +2531,24 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 .position(|m| m.message_id == target_id.to_string().as_str());
             window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
             window.set_chat_follow_bottom(false);
+            let restore_offset = RESTORE_ANCHOR.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                if let Some((pending_chat, pending_id, offset)) = *pending {
+                    if pending_chat == chat_id && pending_id == target_id {
+                        *pending = None;
+                        Some(offset)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+            let offset = restore_offset.unwrap_or(40.0);
+            window.set_open_chat_jump_offset(offset);
+            SCROLL_ANCHORS.with(|anchors| {
+                anchors.borrow_mut().insert(chat_id, (target_id, offset, false));
+            });
             if let Some(index) = index {
                 window.set_open_chat_jump_index(index as i32);
             }
@@ -2823,9 +2897,36 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                     .map(|m| (m.message_id.clone(), m.photo_file_id));
                 window.set_open_chat_messages(ModelRc::from(std::rc::Rc::new(VecModel::from(new_items))));
                 window.set_messages_loading(false);
-                window.set_chat_follow_bottom(true);
-                let token = window.get_open_chat_scroll_token() + 1;
-                window.set_open_chat_scroll_token(token);
+                let saved = SCROLL_ANCHORS.with(|anchors| anchors.borrow().get(&chat_id).copied());
+                if let Some((anchor_id, offset, follow)) = saved.filter(|(id, _, _)| *id != 0) {
+                    if follow {
+                        window.set_chat_follow_bottom(true);
+                        let token = window.get_open_chat_scroll_token() + 1;
+                        window.set_open_chat_scroll_token(token);
+                    } else {
+                        window.set_chat_follow_bottom(false);
+                        window.set_open_chat_jump_offset(offset);
+                        let index = (0..window.get_open_chat_messages().row_count()).find(|&i| {
+                            window
+                                .get_open_chat_messages()
+                                .row_data(i)
+                                .map(|m| m.message_id.parse::<i64>().ok() == Some(anchor_id))
+                                .unwrap_or(false)
+                        });
+                        if let Some(index) = index {
+                            window.set_open_chat_jump_index(index as i32);
+                        } else {
+                            RESTORE_ANCHOR.with(|pending| {
+                                *pending.borrow_mut() = Some((chat_id, anchor_id, offset));
+                            });
+                            fire(&app, UiCommand::JumpToMessage { chat_id, message_id: anchor_id });
+                        }
+                    }
+                } else {
+                    window.set_chat_follow_bottom(true);
+                    let token = window.get_open_chat_scroll_token() + 1;
+                    window.set_open_chat_scroll_token(token);
+                }
                 if std::env::var("TG_OPEN_FIRST_PHOTO").is_ok() {
                     if let Some((message_id, file_id)) = photo {
                         window.invoke_image_clicked(message_id, file_id);
@@ -2993,12 +3094,9 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                         reveal_message_later(&window, message.chat_id, message.id);
                     }
                 }
-                if message.is_outgoing || window.get_chat_follow_bottom() {
-                    // Own messages always bring the view down; incoming ones only when the
-                    // user is already near the bottom, so reading history isn't interrupted.
-                    if message.is_outgoing {
-                        window.set_chat_follow_bottom(true);
-                    }
+                // Strict follow rule: only a user who was already at the bottom follows a
+                // newly arrived message. Sending while reading history must not yank the view.
+                if window.get_chat_follow_bottom() {
                     let token = window.get_open_chat_scroll_token() + 1;
                     window.set_open_chat_scroll_token(token);
                 }
@@ -3169,9 +3267,6 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 window.set_open_chat_pinned_preview("".into());
                 window.set_open_chat_pinned_index(0);
                 window.set_open_chat_pinned_total(0);
-            window.set_open_chat_oldest_date(0);
-            window.set_open_chat_newest_date(0);
-            window.set_open_chat_date_label("".into());
                 return;
             }
             let total = items.len() as i32;
@@ -3237,6 +3332,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             }
         }
         CoreEvent::MessagePhotoReady { chat_id, message_id, image } => {
+            THUMB_REQUESTS.with(|set| { set.borrow_mut().remove(&(chat_id, message_id)); });
             remember_message_photo(chat_id, message_id, &image);
             if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
                 return;
@@ -3274,6 +3370,7 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             }
         }
         CoreEvent::MessagePhotoFailed { chat_id, message_id } => {
+            THUMB_REQUESTS.with(|set| { set.borrow_mut().remove(&(chat_id, message_id)); });
             if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
                 return;
             }

@@ -1,4 +1,4 @@
-﻿import { ScrollView, ListView, LineEdit, Spinner, Slider } from "std-widgets.slint";
+﻿import { ScrollView, ListView, LineEdit, Spinner } from "std-widgets.slint";
 import { AppButton, IconButton } from "widgets.slint";
 import { Theme } from "theme.slint";
 
@@ -74,12 +74,6 @@ export component ConversationView inherits Rectangle {
     in property <image> chat_avatar;
     in property <[MessageItem]> messages;
     in property <bool> messages_loading: false;
-    in property <int> oldest_date: 0;
-    in property <int> newest_date: 0;
-    in property <string> date_label: "";
-    in-out property <bool> date_dragging: false;
-    in-out property <float> date_fraction: 1.0;
-    in-out property <int> date_target: 0;
     in property <bool> can_send: true;
     in property <bool> can_send_media: true;
     in property <bool> editing: false;
@@ -100,8 +94,10 @@ export component ConversationView inherits Rectangle {
     callback inline_seek(string, float);
     callback inline_seek_begin(string);
     callback inline_seek_at(string, float, float, float);
-    callback date_jump(int);
-    callback date_preview(int);
+    callback date_preset(int);
+    callback row_visible(string);
+    callback row_anchor(string, length);
+    callback scroll_anchor_reset();
     callback composer_paste();
     callback composer_paste_text(int, int);
     callback composer_check_clipboard();
@@ -135,20 +131,56 @@ export component ConversationView inherits Rectangle {
     property <length> anchor_height: 0px;
     property <length> conversation-content-height: list.content-height;
     in-out property <int> anchor_capture_token: 0;
+    property <bool> user_scrolling: false;
+    property <bool> scrollbar_dragging: false;
+    property <int> prefetch_dir: 0;
+    function apply_anchor() {
+        if (anchor_pending && !scrollbar_dragging) {
+            list.content-y = anchor_y - (list.content-height - anchor_height);
+            anchor_pending = false;
+        }
+    }
+    function apply_pending_bottom() {
+        if (pending_bottom && !scrollbar_dragging && !user_scrolling) {
+            list.content-y = -max(0px, list.content-height - list.visible-height);
+            pending_bottom = false;
+        }
+    }
+    scroll_end_timer := Timer {
+        interval: 140ms;
+        running: false;
+        triggered => {
+            user_scrolling = false;
+            apply_anchor();
+            apply_pending_bottom();
+        }
+    }
+    prefetch_timer := Timer {
+        interval: 160ms;
+        running: false;
+        triggered => {
+            if (!scrollbar_dragging) {
+                if (prefetch_dir == 1) { scrolled_near_top(); }
+                if (prefetch_dir == 2) { scrolled_near_bottom(); }
+            }
+            prefetch_dir = 0;
+        }
+    }
     changed anchor_capture_token => {
         anchor_y = list.content-y;
         anchor_height = list.content-height;
         anchor_pending = true;
     }
     changed conversation-content-height => {
-        if (anchor_pending) {
-            // Keep the same visible content when a page is inserted above or below.
-            // This uses Slint's real laid-out content height, never row estimates.
-            list.content-y = anchor_y - (list.content-height - anchor_height);
-            anchor_pending = false;
-        } else if (pending_bottom) {
-            list.content-y = -1000000px;
-            pending_bottom = false;
+        if (!scrollbar_dragging) {
+            apply_anchor();
+            apply_pending_bottom();
+        }
+    }
+    changed scrollbar_dragging => {
+        if (!scrollbar_dragging) {
+            apply_anchor();
+            apply_pending_bottom();
         }
     }
     changed scroll_token => {
@@ -160,8 +192,9 @@ export component ConversationView inherits Rectangle {
     in-out property <int> focus_token: 0;
     in-out property <int> composer_caret_request: -1;
     in-out property <int> jump_index: -1;
+    in-out property <length> jump_offset: 40px;
     public function scroll_to_row(y: length) {
-        list.content-y = -max(0px, y - 40px);
+        list.content-y = -max(0px, y - jump_offset);
         follow_bottom = false;
         jump_index = -1;
     }
@@ -170,7 +203,6 @@ export component ConversationView inherits Rectangle {
         if (jump_index >= 0 && jump_index < messages.length) {
             follow_bottom = false;
             list.content-x = 0px;
-            list.ensure-row-visible(jump_index, ScrollBehavior.instant);
         }
         jump_index = -1;
     }
@@ -178,36 +210,21 @@ export component ConversationView inherits Rectangle {
     date_popup := PopupWindow {
         x: 300px;
         y: 56px;
-        width: 330px;
-        height: 92px;
+        width: 210px;
+        height: 192px;
         Rectangle {
             border-radius: 10px;
             background: Theme.sidebar;
             border-width: 1px;
             border-color: Theme.divider;
             VerticalLayout {
-                padding: 10px;
+                padding: 8px;
                 spacing: 6px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text { text: "Jump to date"; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
-                    Text { text: date_dragging ? date_label : ""; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
-                }
-                Slider {
-                    minimum: 0;
-                    maximum: 1;
-                    value <=> date_fraction;
-                    changed(v) => {
-                        date_dragging = true;
-                        date_target = oldest_date + round((newest_date - oldest_date) * v);
-                        date_preview(date_target);
-                    }
-                    released(v) => {
-                        date_dragging = false;
-                        date_target = oldest_date + round((newest_date - oldest_date) * v);
-                        date_jump(date_target);
-                    }
-                }
+                Text { text: "Go to date"; color: Theme.text; font-size: 13px; font-weight: 600; }
+                AppButton { text: "Today"; compact: true; clicked => { date_popup.close(); date_preset(0); } }
+                AppButton { text: "7 days ago"; compact: true; clicked => { date_popup.close(); date_preset(7); } }
+                AppButton { text: "30 days ago"; compact: true; clicked => { date_popup.close(); date_preset(30); } }
+                AppButton { text: "1 year ago"; compact: true; clicked => { date_popup.close(); date_preset(365); } }
             }
         }
     }
@@ -274,7 +291,7 @@ export component ConversationView inherits Rectangle {
                 }
 
                 Rectangle { horizontal-stretch: 1; }
-                if newest_date > oldest_date: AppButton {
+                AppButton {
                     text: "Date";
                     compact: true;
                     width: 54px;
@@ -406,29 +423,67 @@ export component ConversationView inherits Rectangle {
             opacity: messages_loading ? 0.0 : 1.0;
             animate opacity { duration: 160ms; easing: ease-out; }
 
-            list := ListView {
+            list := ScrollView {
                 width: 100%;
                 height: 100%;
                 vertical-scrollbar-policy: always-off;
                 horizontal-scrollbar-policy: always-off;
+                content-width: list.visible-width;
+                content-height: message_column.preferred-height;
 
                 // Infinite scroll towards older history: content-y is 0 at the top.
                 scrolled => {
                     // Only a real near-bottom position enables follow mode.
                     follow_bottom = list.content-height + list.content-y - list.visible-height < 24px;
+                    root.scroll_anchor_reset();
                     root.scroll_position(list.content-y, list.content-height, messages.length);
-                    if (messages.length > 0 && list.content-y > -600px) {
-                        scrolled_near_top();
-                    }
-                    if (list.content-height + list.content-y - list.visible-height < 320px) {
-                        scrolled_near_bottom();
+                    user_scrolling = true;
+                    scroll_end_timer.restart();
+                    if (!scrollbar_dragging) {
+                        // Prefetch after the gesture settles; pages arriving during wheel
+                        // movement must not move the content under the user.
+                        if (messages.length > 0 && list.content-y > -600px) {
+                            prefetch_dir = 1;
+                            prefetch_timer.restart();
+                        }
+                        if (list.content-height + list.content-y - list.visible-height < 320px) {
+                            prefetch_dir = 2;
+                            prefetch_timer.restart();
+                        }
                     }
                 }
 
+                message_column := VerticalLayout {
+                    width: list.visible-width;
                 for item[index] in messages: Rectangle {
                     height: row_stack.preferred-height;
                     width: 100%;
                     clip: true;
+                    property <bool> row-visible: false;
+                    property <length> scroll-watch: list.content-y;
+                    property <length> pos-watch: self.y;
+                    function update-row-visibility() {
+                        let top = -list.content-y;
+                        let visible = self.y + self.height > top
+                            && self.y < top + list.visible-height;
+                        if (visible) {
+                            root.row_anchor(item.message_id, self.y + list.content-y);
+                            if (!row-visible) {
+                                row-visible = true;
+                                root.row_visible(item.message_id);
+                            }
+                        } else if (row-visible) {
+                            row-visible = false;
+                        }
+                    }
+                    changed scroll-watch => { update-row-visibility(); }
+                    changed pos-watch => { update-row-visibility(); }
+                    property <int> jump-marker: root.jump_index;
+                    changed jump-marker => {
+                        if (jump-marker == index) {
+                            root.scroll_to_row(self.y);
+                        }
+                    }
 
                     // New rows fade in instead of popping in abruptly. `reveal` starts false
                     // only for freshly appended messages; Rust flips it one frame later so
@@ -1215,6 +1270,7 @@ export component ConversationView inherits Rectangle {
                     }
                     }
                 }
+                }
             }
 
             // Visible custom scrollbar (the standard ListView scrollbar is hidden by the style).
@@ -1233,12 +1289,45 @@ export component ConversationView inherits Rectangle {
                 x: parent.width - 12px;
                 width: 12px;
                 height: 100%;
-                clicked => {
-                    list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
-                }
-                moved => {
-                    if (track.pressed) {
+                pointer-event(pe) => {
+                    if (pe.kind == PointerEventKind.down) {
+                        scrollbar_dragging = true;
+                        prefetch_dir = 0;
+                        user_scrolling = true;
                         list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                    } else if (pe.kind == PointerEventKind.move && track.pressed) {
+                        list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                    } else if (pe.kind == PointerEventKind.up) {
+                        list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                        scrollbar_dragging = false;
+                        scroll_end_timer.restart();
+                    }
+                }
+            }
+
+            if !follow_bottom && messages.length > 0: Rectangle {
+                width: 38px;
+                height: 38px;
+                x: parent.width - 52px;
+                y: parent.height - 52px;
+                border-radius: 19px;
+                background: Theme.accent;
+                Text {
+                    text: "\u{2193}";
+                    color: #ffffff;
+                    font-size: 18px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: 100%;
+                    height: 100%;
+                }
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        list.content-y = -1000000px;
+                        follow_bottom = true;
                     }
                 }
             }
