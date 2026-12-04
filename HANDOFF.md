@@ -49,6 +49,14 @@ Scripts are not yet executed on a real Windows box — expect small fixes.
 6. Sticker/GIF/voice real-account action audit incomplete.
 7. Date jump removed; no full-history navigation right now.
 
+## User principles
+
+- Stability first: chat scrolling/position must feel invisible; no jerks, no experiments on the user.
+- Minimal RAM for a TDLib client (~200 MB real target); no unnecessary features/assets.
+- Keep unique advantages: deleted-message archive, inline voice/circles, in-window libmpv, own API keys, native Rust/Slint.
+- No crutches: no layout estimates, no timer-based fixes, no duplicate state.
+- Test on the real account, both Linux and Windows builds; report measured evidence.
+
 ## Rules
 
 - No layout estimates for final positions; no absolute row math.
