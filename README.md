@@ -48,6 +48,9 @@ Windows (cross-compile from Linux):
 ./build-windows.sh
 ```
 
+Windows native build: see [BUILD-WINDOWS.md](BUILD-WINDOWS.md) and run
+`build-windows.ps1` from PowerShell.
+
 Prebuilt archives are attached to GitHub Releases.
 
 ## Data

@@ -40,7 +40,7 @@ fn remember_message_photo(chat_id: i64, message_id: i64, image: &DecodedImage) {
         let mut cache = cache.borrow_mut();
         // Sharp previews are a convenience cache, not message state. Keep it bounded so a
         // long chat cannot retain every decoded 320px image for the session.
-        if cache.len() > 64 && !cache.contains_key(&(chat_id, message_id)) {
+        if cache.len() > 32 && !cache.contains_key(&(chat_id, message_id)) {
             cache.clear();
         }
         cache.insert((chat_id, message_id), image.clone());
@@ -199,8 +199,8 @@ fn main() {
     }
 
     clear_legacy_image_caches();
-    platform::files::prune_cache_dir(&platform::files::avatar_cache_dir(), 64 * 1024 * 1024);
-    platform::files::prune_cache_dir(&platform::files::thumb_cache_dir(), 128 * 1024 * 1024);
+    platform::files::prune_cache_dir(&platform::files::avatar_cache_dir(), 32 * 1024 * 1024);
+    platform::files::prune_cache_dir(&platform::files::thumb_cache_dir(), 64 * 1024 * 1024);
 
     // TDLib's file cache is separate from our DB. Cap the big buckets so downloaded videos
     // don't quietly take several GB; opening an evicted file makes TDLib fetch it again.
@@ -1047,6 +1047,25 @@ fn wire_callbacks(window: &AppWindow, app: Arc<App>, chats: SharedChats) {
             if let Ok(chat_id_i64) = chat_id.parse::<i64>() {
                 fire(&app, UiCommand::LoadOlderMessages(chat_id_i64));
             }
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_date_preview(move |date: i32| {
+        if let Some(window) = weak.upgrade() {
+            window.set_open_chat_date_label(
+                platform::timefmt::date_label(date as i64).into(),
+            );
+        }
+    });
+
+    let weak = window.as_weak();
+    window.on_date_jump({
+        let app = rt_app.clone();
+        move |date: i32| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(chat_id) = window.get_open_chat_id().parse::<i64>() else { return };
+            fire(&app, UiCommand::JumpToDate { chat_id, date: date as i64 });
         }
     });
 
@@ -2428,6 +2447,13 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
             window.set_chat_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
             window.set_chat_search_loading(false);
         }
+        CoreEvent::ChatDateRange { chat_id, oldest, newest } => {
+            if window.get_open_chat_id().parse::<i64>() == Ok(chat_id) {
+                window.set_open_chat_oldest_date(oldest as i32);
+                window.set_open_chat_newest_date(newest as i32);
+                window.set_open_chat_date_label(platform::timefmt::date_label(newest).into());
+            }
+        }
         CoreEvent::MessageJumped { chat_id, messages, target_id } => {
             if window.get_open_chat_id().parse::<i64>() != Ok(chat_id) {
                 return;
@@ -2764,9 +2790,21 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 .parse::<i64>()
                 .unwrap_or(0);
             let is_channel = window.get_open_chat_is_channel();
+            let len = messages.len();
             let mut new_items: Vec<MessageItem> = messages
                 .iter()
-                .map(|m| to_message_item(m, &chat_title, read_outbox, is_channel, window.get_auto_download_media(), true))
+                .enumerate()
+                .map(|(i, m)| {
+                    let visible = i + 12 >= len;
+                    to_message_item(
+                        m,
+                        &chat_title,
+                        read_outbox,
+                        is_channel,
+                        window.get_auto_download_media(),
+                        visible,
+                    )
+                })
                 .collect();
             annotate_dates(&mut new_items);
             let model = window.get_open_chat_messages();
@@ -3131,6 +3169,9 @@ fn apply_event(window: &AppWindow, event: CoreEvent, chats: &SharedChats, app: &
                 window.set_open_chat_pinned_preview("".into());
                 window.set_open_chat_pinned_index(0);
                 window.set_open_chat_pinned_total(0);
+            window.set_open_chat_oldest_date(0);
+            window.set_open_chat_newest_date(0);
+            window.set_open_chat_date_label("".into());
                 return;
             }
             let total = items.len() as i32;
@@ -3776,9 +3817,6 @@ fn to_message_item(
     if let Some(image) = &cached {
         hydrated.photo = Some(image.clone());
     }
-    if !load_media {
-        hydrated.photo = None;
-    }
     let has_cached_thumb = cached_thumb.is_some();
     // Aspect of the image TDLib knows about (minithumbnail or cached full preview). The
     // ~320px thumbnail shown in the bubble has the same aspect, so one value serves both.
@@ -3887,7 +3925,8 @@ fn to_message_item(
         show_date: false,
         // The spinner is a small corner badge in the UI, so it can stay visible while the
         // minithumbnail is shown underneath instead of hiding the preview.
-        photo_loading: cached.is_none()
+        photo_loading: load_media
+            && cached.is_none()
             && !has_cached_thumb
             && auto_download
             && hydrated.thumb_file_id.is_some(),

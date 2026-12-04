@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::telegram::{ChatSummary, Message};
 
 /// Bound the data window per open chat. The UI also trims its model to this number.
-pub const MAX_OPEN_MESSAGES: usize = 120;
+pub const MAX_OPEN_MESSAGES: usize = 100;
 
 pub struct AppState {
     pub chat_list: Vec<ChatSummary>,

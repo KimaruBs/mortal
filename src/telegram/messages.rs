@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -236,6 +237,49 @@ impl Messages {
                 std::time::Duration::from_secs(300),
             )
             .await;
+    }
+
+    /// TDLib's date jump. Returns the newest message at or before `date`.
+    pub async fn message_by_date(&self, chat_id: i64, date: i64) -> Option<Message> {
+        let resp = self
+            .client
+            .call(
+                "getChatMessageByDate",
+                json!({ "chat_id": chat_id, "date": date as i32 }),
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()?;
+        if resp.get("@type").and_then(Value::as_str) == Some("error") {
+            log::debug!("getChatMessageByDate({date}) failed: {resp}");
+            return None;
+        }
+        parse_message(chat_id, &resp)
+    }
+
+    /// Find the oldest message date without walking all history. getChatMessageByDate is
+    /// monotonic: it returns 404 before the first message and a message thereafter.
+    pub async fn oldest_message_date(&self, chat_id: i64, newest: i64) -> i64 {
+        if newest <= 0 {
+            return 0;
+        }
+        let mut lo = 1_000_000_000i64.min(newest);
+        let mut hi = newest;
+        for _ in 0..20 {
+            if hi.saturating_sub(lo) <= 86_400 {
+                break;
+            }
+            let mid = lo + (hi - lo) / 2;
+            if self.message_by_date(chat_id, mid).await.is_some() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        self.message_by_date(chat_id, hi)
+            .await
+            .map(|m| m.date_unix)
+            .unwrap_or(lo)
     }
 
     /// First page for a chat: the most recent `PAGE_SIZE` messages.
@@ -1804,6 +1848,15 @@ pub fn parse_message(chat_id: i64, raw: &Value) -> Option<Message> {
                 .and_then(Value::as_i64)
                 .map(|v| v as i32),
             "video_note".to_string(),
+        ),
+        "messageSticker" => (
+            content
+                .get("sticker")
+                .and_then(|s| s.get("sticker"))
+                .and_then(|f| f.get("id"))
+                .and_then(Value::as_i64)
+                .map(|v| v as i32),
+            "sticker".to_string(),
         ),
         _ => (None, String::new()),
     };

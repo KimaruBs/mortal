@@ -1,7 +1,7 @@
 /target
 /dist-linux
 /dist-win
-/mpv-win
+/mpv-win/*.dll
 /tdlib/bin
 *.tar.gz
 *.zip

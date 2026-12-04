@@ -35,8 +35,8 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [ ] Full 599 animated emoji set (fetch script exists)
 - [ ] Bigger fonts / readable meta everywhere
 - [ ] More animations and interactions (profile links → message, etc.)
-- [ ] Full-chat quick jump slider (blocked: ListView positioning unreliable in current Slint)
-- [ ] Virtualized message list (visible rows only) — not done, current build realizes the loaded window
+- [x] Full-chat date jump (getChatMessageByDate; 10/50/90% verified; oldest-date search 10–15 s, not cached yet)
+- [x] Virtualized message list (Slint ListView; only visible rows realized; opens at bottom, pin jumps, both scroll directions)
 
 ## Player
 
@@ -52,7 +52,7 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [x] Settings: unlimited cache, cache cap, messages per page
 - [x] Loading older/newer preserves scroll anchor
 - [~] Unlimited cache fully honored after restart
-- [~] RAM profiling: idle 383 MB / chat 431 MB / after scroll 481 MB (was 892 MB); further reduction pending
+- [~] RAM: idle 322 MB / chat 338 MB / scroll 351 MB (targets <200/<300 missed, <400 met); profiling TDLib/Slint floor
 - [ ] Bounded TDLib/libmpv memory (mpv idle release pending)
 
 ## Builds / release
@@ -62,6 +62,7 @@ Legend: `[x]` done · `[~]` partial · `[ ]` planned.
 - [x] No developer paths in binaries
 - [x] GitHub repo + release v0.9.19
 - [ ] Update release with current build
+- [x] Native Windows build scripts + docs (build-windows.ps1, fetch-win-deps.ps1, BUILD-WINDOWS.md)
 - [ ] CI for automated builds (optional)
 
 ## Known issues

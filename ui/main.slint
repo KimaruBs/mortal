@@ -70,6 +70,9 @@ export component AppWindow inherits Window {
     in property <[ChatItem]> forward_items: [];
     in property <string> forward_message_id: "";
     in-out property <int> open_chat_scroll_token: 0;
+    in-out property <int> open_chat_oldest_date: 0;
+    in-out property <int> open_chat_newest_date: 0;
+    in-out property <string> open_chat_date_label: "";
     in-out property <int> open_chat_jump_index: -1;
     in-out property <bool> chat_follow_bottom: true;
     in-out property <string> draft_text: "";
@@ -118,6 +121,8 @@ export component AppWindow inherits Window {
     callback inline_stop();
     callback scroll_position(length, length, int);
     callback load_newer_messages();
+    callback date_jump(int);
+    callback date_preview(int);
 
     in property <bool> showing_settings: false;
     default-font-family: "Mortal Sans Emoji";
@@ -406,6 +411,11 @@ export component AppWindow inherits Window {
             editing: editing_message_id != "";
             reply_preview: root.reply_preview;
             scroll_token <=> open_chat_scroll_token;
+            oldest_date: root.open_chat_oldest_date;
+            newest_date: root.open_chat_newest_date;
+            date_label: root.open_chat_date_label;
+            date_jump(date) => { root.date_jump(date); }
+            date_preview(date) => { root.date_preview(date); }
             draft_text <=> draft_text;
             send_clicked => { send_message(); }
             attach_clicked => { attach_clicked(); }

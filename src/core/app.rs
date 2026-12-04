@@ -230,7 +230,7 @@ impl App {
                                 "setOption",
                                 serde_json::json!({
                                     "name": "message_unload_delay",
-                                    "value": { "@type": "optionValueInteger", "value": 60 }
+                                    "value": { "@type": "optionValueInteger", "value": 15 }
                                 }),
                             )
                             .await;
@@ -240,10 +240,10 @@ impl App {
                             .send(
                                 "optimizeStorage",
                                 serde_json::json!({
-                                    "size": 1_000_000_000i64,
-                                    "ttl": 7 * 86_400,
-                                    "count": 1000,
-                                    "immunity_delay": 60,
+                                    "size": 300_000_000i64,
+                                    "ttl": 3 * 86_400,
+                                    "count": 500,
+                                    "immunity_delay": 30,
                                     "file_types": [],
                                     "chat_ids": [],
                                     "exclude_chat_ids": [],
@@ -433,6 +433,24 @@ impl App {
                                         is_initial_page: true,
                                     })
                                     .await;
+                                {
+                                    let newest = page.last().map(|m| m.date_unix).unwrap_or(0);
+                                    if newest > 0 {
+                                        let messages = messages_api.clone();
+                                        let tx = event_tx.clone();
+                                        tokio::spawn(async move {
+                                            let oldest = messages.oldest_message_date(chat_id, newest).await;
+                                            log::debug!("date range chat {chat_id}: oldest={oldest} newest={newest}");
+                                            let _ = tx
+                                                .send(CoreEvent::ChatDateRange {
+                                                    chat_id,
+                                                    oldest,
+                                                    newest,
+                                                })
+                                                .await;
+                                        });
+                                    }
+                                }
                                 let title = chat_title(&state, chat_id).await;
                                 archive_page(&db, &title, chat_id, &page);
                                 if state.lock().await.auto_download_media() {
@@ -958,6 +976,22 @@ impl App {
                                 Err(e) => {
                                     let _ = tx
                                         .send(CoreEvent::Info(format!("Search failed: {e}")))
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::JumpToDate { chat_id, date } => {
+                        let messages_api = messages_api.clone();
+                        let tx = event_tx.clone();
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            if let Some(target) = messages_api.message_by_date(chat_id, date).await {
+                                if let Ok(page) = messages_api.load_around(chat_id, target.id).await {
+                                    let target_id = target.id;
+                                    state.lock().await.replace_messages(chat_id, page.clone());
+                                    let _ = tx
+                                        .send(CoreEvent::MessageJumped { chat_id, messages: page, target_id })
                                         .await;
                                 }
                             }
@@ -2283,7 +2317,7 @@ fn spawn_photo_downloads(
     page: &[crate::telegram::Message],
 ) {
     spawn_auto_cache(messages.clone(), event_tx.clone(), page);
-    for message in page.iter().rev() {
+    for message in page.iter().rev().take(12) {
         // Voice notes/audio/video notes often have no in-bubble thumbnail. They still need
         // to visibly auto-cache after the chat page loads.
         if message.thumb_file_id.is_none() {

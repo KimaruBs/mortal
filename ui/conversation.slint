@@ -1,4 +1,4 @@
-﻿import { ScrollView, ListView, LineEdit, Spinner } from "std-widgets.slint";
+﻿import { ScrollView, ListView, LineEdit, Spinner, Slider } from "std-widgets.slint";
 import { AppButton, IconButton } from "widgets.slint";
 import { Theme } from "theme.slint";
 
@@ -74,6 +74,12 @@ export component ConversationView inherits Rectangle {
     in property <image> chat_avatar;
     in property <[MessageItem]> messages;
     in property <bool> messages_loading: false;
+    in property <int> oldest_date: 0;
+    in property <int> newest_date: 0;
+    in property <string> date_label: "";
+    in-out property <bool> date_dragging: false;
+    in-out property <float> date_fraction: 1.0;
+    in-out property <int> date_target: 0;
     in property <bool> can_send: true;
     in property <bool> can_send_media: true;
     in property <bool> editing: false;
@@ -94,6 +100,8 @@ export component ConversationView inherits Rectangle {
     callback inline_seek(string, float);
     callback inline_seek_begin(string);
     callback inline_seek_at(string, float, float, float);
+    callback date_jump(int);
+    callback date_preview(int);
     callback composer_paste();
     callback composer_paste_text(int, int);
     callback composer_check_clipboard();
@@ -139,7 +147,7 @@ export component ConversationView inherits Rectangle {
             list.content-y = anchor_y - (list.content-height - anchor_height);
             anchor_pending = false;
         } else if (pending_bottom) {
-            list.content-y = -max(0px, list.content-height - list.visible-height);
+            list.content-y = -1000000px;
             pending_bottom = false;
         }
     }
@@ -162,8 +170,46 @@ export component ConversationView inherits Rectangle {
         if (jump_index >= 0 && jump_index < messages.length) {
             follow_bottom = false;
             list.content-x = 0px;
+            list.ensure-row-visible(jump_index, ScrollBehavior.instant);
         }
         jump_index = -1;
+    }
+
+    date_popup := PopupWindow {
+        x: 300px;
+        y: 56px;
+        width: 330px;
+        height: 92px;
+        Rectangle {
+            border-radius: 10px;
+            background: Theme.sidebar;
+            border-width: 1px;
+            border-color: Theme.divider;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Jump to date"; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: date_dragging ? date_label : ""; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
+                }
+                Slider {
+                    minimum: 0;
+                    maximum: 1;
+                    value <=> date_fraction;
+                    changed(v) => {
+                        date_dragging = true;
+                        date_target = oldest_date + round((newest_date - oldest_date) * v);
+                        date_preview(date_target);
+                    }
+                    released(v) => {
+                        date_dragging = false;
+                        date_target = oldest_date + round((newest_date - oldest_date) * v);
+                        date_jump(date_target);
+                    }
+                }
+            }
+        }
     }
 
     VerticalLayout {
@@ -228,6 +274,12 @@ export component ConversationView inherits Rectangle {
                 }
 
                 Rectangle { horizontal-stretch: 1; }
+                if newest_date > oldest_date: AppButton {
+                    text: "Date";
+                    compact: true;
+                    width: 54px;
+                    clicked => { date_popup.show(); }
+                }
                 IconButton {
                     icon: "search";
                     clicked => { root.search_visible = !root.search_visible; if (!root.search_visible) { root.close_search(); } }
@@ -354,13 +406,11 @@ export component ConversationView inherits Rectangle {
             opacity: messages_loading ? 0.0 : 1.0;
             animate opacity { duration: 160ms; easing: ease-out; }
 
-            list := ScrollView {
+            list := ListView {
                 width: 100%;
                 height: 100%;
                 vertical-scrollbar-policy: always-off;
                 horizontal-scrollbar-policy: always-off;
-                content-width: list.visible-width;
-                content-height: message_column.preferred-height;
 
                 // Infinite scroll towards older history: content-y is 0 at the top.
                 scrolled => {
@@ -375,20 +425,10 @@ export component ConversationView inherits Rectangle {
                     }
                 }
 
-                message_column := VerticalLayout {
-                    width: list.visible-width;
                 for item[index] in messages: Rectangle {
-                    // The layout owns y and height. A jump request is answered by the target
-                    // row itself using its real laid-out y, not a Rust estimate.
                     height: row_stack.preferred-height;
                     width: 100%;
                     clip: true;
-                    property <int> jump-marker: root.jump_index;
-                    changed jump-marker => {
-                        if (jump-marker == index) {
-                            root.scroll_to_row(self.y);
-                        }
-                    }
 
                     // New rows fade in instead of popping in abruptly. `reveal` starts false
                     // only for freshly appended messages; Rust flips it one frame later so
@@ -909,9 +949,11 @@ export component ConversationView inherits Rectangle {
                                     width: 100%;
                                     // Keep the real aspect ratio of the photo/thumbnail instead of
                                     // squeezing every image into the same 240x170 box.
-                                    height: item.photo_aspect > 0
-                                        ? min(420px, self.width * item.photo_aspect)
-                                        : 170px;
+                                    height: item.media_kind == "sticker"
+                                        ? self.width
+                                        : (item.photo_aspect > 0
+                                            ? min(420px, self.width * item.photo_aspect)
+                                            : 170px);
 
                                     // Two separate Image elements on purpose: Slint's recycled
                                     // ListView rows otherwise keep painting the old 20px
@@ -1172,7 +1214,6 @@ export component ConversationView inherits Rectangle {
                         }
                     }
                     }
-                }
                 }
             }
 
