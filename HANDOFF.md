@@ -93,14 +93,20 @@ paths are remapped out of the binary. Output: `dist-win-natural\mortal.exe`.
   staying on "Connecting…"; credentials come from `src/private_credentials.rs` (baked) or
   `TG_API_ID`/`TG_API_HASH` env overrides. After 20 s on the connecting screen a
   network/proxy/credentials hint is shown.
-- Mortal 0.9.20 native Windows release (warm account/data, built 2026-12-06 15:03:15):
+- Mortal 0.9.20 native Windows release (warm account/data, built 2026-12-06 16:52:56):
   latest measured release sessions: `Vostok BYBIT Impulses` after a scrollbar drag through
   old pages 223.8 MiB WS / 250.6 private, 33 threads; private chat `Глеб` after clipboard
   editing 250.4 / 248.1, 35 threads. The previous 0.9.19 release measured 279 MiB WS / 286 MiB
   private idle. No idle mpv core is present.
 - 0.9.20 startup verified with the release exe after removing `%APPDATA%\Mortal\env` and with
   no exported `TG_API_*`: the keys came from the compiled `private_credentials.rs` and the
-  chat still opened at its newest message.
+  chat still opened at its newest message. `AuthorizationStateReady` and
+  `connectionStateReady` were written to `%APPDATA%\Mortal\logs\mortal.log`.
+- A second instance is rejected by the PID lock and restores the existing "Mortal" window;
+  this prevents two TDLib instances from fighting over the same database (the old
+  endless-Connecting failure mode). The log rotates at 8 MiB.
+- `src/private_credentials.rs` is a gitignored .rs file; `src/private_credentials.example.rs`
+  is the only credential-shaped file in git. There is no credentials file in app data.
 - Clipboard verified in the final release exe under the Russian keyboard layout: typing
   physical A/B/C then Ctrl+A, Ctrl+X, Ctrl+V round-tripped `фис` in the composer. The same
   backend normalization applies to every TextInput/LineEdit; Ctrl+C/X/V/A/Z no longer depend
@@ -121,11 +127,11 @@ paths are remapped out of the binary. Output: `dist-win-natural\mortal.exe`.
 
 ## One folder (2026-12-06)
 
-`C:\Users\Kirill\Mortal` is the single self-contained folder: `mortal.exe` (51,132,416 bytes),
+`C:\Users\Kirill\Mortal` is the single self-contained folder: `mortal.exe` (51,137,024 bytes),
 runtime DLLs, the full source (including `src/private_credentials.rs`), and `build.ps1`. Run
 the exe directly; rebuild in place with `powershell -ExecutionPolicy Bypass -File .\build.ps1`.
 There is no `local.env` or `%APPDATA%` credential file. SHA256 of the exe:
-`A63A5544BAEE6DCE485BF3DD445823EAD35925A6C1C99943648CED2B38A1FC0D`.
+`6A7FE044238B0B5CC3B8FE938992C58AF2730AFCCD10DEFEFC0A65ED9F578088`.
 
 Do not publish this folder or its exe: both contain personal API credentials. The older
 `mortal-0.9.20-win64-final.zip`/`mortal-0.9.20-src.zip` artifacts were removed because they

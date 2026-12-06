@@ -2,11 +2,11 @@
 
 Run mortal.exe. Keep the DLLs in this folder.
 
-This folder contains the full source and local.env. Rebuild with:
+This folder contains the full source and src/private_credentials.rs.
+Rebuild in place with:
   powershell -ExecutionPolicy Bypass -File .\build.ps1
-local.env is read by build.rs on every build, so the resulting exe has
-TG_API_ID / TG_API_HASH baked in and needs no separate env file.
+build.rs compiles that source file into every build, so the exe has
+TG_API_ID / TG_API_HASH baked in. There is no local.env or AppData env file.
 
-Do not publish this folder or the exe: local.env and the binary contain
-the owner's Telegram API credentials. For a public build, remove local.env
-and build with your own keys (or CI secrets).
+Do not publish this folder or the exe: src/private_credentials.rs and the
+binary contain the owner's Telegram API credentials.
