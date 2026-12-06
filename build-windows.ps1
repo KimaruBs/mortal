@@ -109,7 +109,7 @@ Copy-Item -Force "mpv-win\*.dll" $out
 @(
     "Mortal 0.9.20"
     "built: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
-    "features: incremental paging, scrollbar drag paging, non-US keyboard shortcuts"
+    "features: incremental paging, scrollbar drag paging, non-US keyboard shortcuts, single instance, file log"
 ) | Set-Content -LiteralPath (Join-Path $out "build-info.txt") -Encoding ascii
 
 Write-Host ""
