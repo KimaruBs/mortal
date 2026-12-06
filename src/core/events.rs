@@ -26,8 +26,10 @@ pub enum UiCommand {
     SubmitPassword(String),
     OpenChat(i64),
     CloseChat(i64),
-    LoadOlderMessages(i64),
-    LoadNewerMessages(i64),
+    /// `force` bypasses the wheel-scroll debounce; it is used by a deliberate scrollbar
+    /// drag, where one request is issued per merged page and the UI already serializes them.
+    LoadOlderMessages { chat_id: i64, force: bool },
+    LoadNewerMessages { chat_id: i64, force: bool },
     SendText { chat_id: i64, text: String, reply_to: Option<i64> },
     SendMedia { chat_id: i64, path: String, kind: MediaKind, reply_to: Option<i64> },
     RequestFullSizeImage { chat_id: i64, message_id: i64, file_id: i32 },
@@ -61,6 +63,7 @@ pub enum UiCommand {
     SearchChatMessages { chat_id: i64, query: String },
     JumpToMessage { chat_id: i64, message_id: i64 },
     JumpToDate { chat_id: i64, date: i64 },
+    JumpToLatest { chat_id: i64 },
     LoadMessageThumb { chat_id: i64, message_id: i64 },
     ForwardMessage { from_chat_id: i64, to_chat_id: i64, message_id: i64 },
     AddReaction { chat_id: i64, message_id: i64, emoji: String },
@@ -114,7 +117,18 @@ pub enum CoreEvent {
     ForwardTargets { query: String, chats: Vec<ChatSummary> },
     Info(String),
     ChatUpdated(ChatSummary),
-    MessagesLoaded { chat_id: i64, messages: Vec<Message>, is_initial_page: bool },
+    MessagesLoaded {
+        chat_id: i64,
+        messages: Vec<Message>,
+        is_initial_page: bool,
+        /// True when `messages` is the complete bounded window, not just a page delta. The UI
+        /// replaces the model atomically and restores the saved anchor by message id.
+        full_window: bool,
+        /// True when the last row in this window is the chat's newest message. Follow mode is
+        /// allowed only at the live end; reaching the bottom of an old date window must not
+        /// start chasing the present.
+        at_live_end: bool,
+    },
     /// Verified archived deletions, merged after the live page has already painted.
     ArchivedMessages { chat_id: i64, messages: Vec<Message> },
     MessagesAppended { chat_id: i64, messages: Vec<Message> },
@@ -123,6 +137,8 @@ pub enum CoreEvent {
     NewMessage { message: Message, notify: bool },
     MessageSent { chat_id: i64, old_message_id: i64, message: Message, failed: bool },
     MessageSenderResolved { chat_id: i64, message_id: i64, sender_name: String },
+    /// One downloaded custom-emoji artwork. Not chat-scoped: custom emoji ids are global.
+    CustomEmojiReady { custom_emoji_id: i64, image: DecodedImage },
     /// Batched variant used after loading/prefetching a page or jumping to a search hit:
     /// resolving 60 names one by one made each resolution trigger a full message-list
     /// relayout on the UI thread, which looked like a freeze.

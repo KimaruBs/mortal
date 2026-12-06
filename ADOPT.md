@@ -292,21 +292,42 @@ scene buffers.
 
 ## 5. Open defects and next safe steps
 
-1. **Reopen anchor is not exact.** On the current release, scrolling to ~12:22,
-   leaving and reopening restored ~10:44 the same day: a nearby but wrong message.
-   Evidence: `/tmp/opencode/anchor_final_before.png` and
-   `/tmp/opencode/anchor_final_after.png`. Do not describe per-chat restore as exact
-   until this is fixed. Next attempt should capture the top visible row set at close
-   (not a single race-prone callback) and restore against stable row heights.
-2. **True virtualization is still not adopted.** Mortal keeps a bounded 100-message
-   window in a ScrollView; it does not realize only the viewport. The ListView trace
-   failure above is the reason. Revisit only with a clean height/anchor invariant.
-3. **Memory target is not met.** TDLib is ~62–69 MiB; the rest is UI/assets/GL.
-   Do not blame TDLib for the 300 MB floor.
-4. **Two idle mpv cores.** If strict “one idle mpv” is required, the viewer and inline
-   players need a shared engine or a single render-context owner.
-5. **Thumbnail sharpening** is visible on the tested old photo, but not pixel-diffed
-   against the minithumbnail. Add a deterministic screenshot test before claiming it.
-6. **TDLib storage statistics** were not echoed by the probe (`getStorageStatisticsFast`
+1. **Reopen anchor (fixed in 0.9.20).** The saved position is a settled (message id, viewport
+   pixel offset) snapshot; the bounded window is replaced atomically and restored against the
+   measured row. Verified on the real account by close/reopen of a scrolled chat: the settled
+   anchor id and offset before and after were identical.
+2. **True virtualization is still not adopted.** Mortal keeps an atomic 160-message window in
+   a ScrollView; it does not realize only the viewport. The ListView trace failure above is
+   still the reason; revisit only with a clean height/anchor invariant.
+3. **Memory target is not met.** TDLib is ~62-69 MiB; the rest is UI/assets/GL. The 0.9.20
+   native Windows numbers are recorded in HANDOFF.
+4. **mpv idle cores (fixed in 0.9.20).** The inline core is created only when a voice/audio/
+   video-note actually starts, the full viewer is lazy, and an idle core is released after 5 s.
+   At most one core is alive while media plays.
+5. **Custom emoji (partial in 0.9.20).** `textEntityTypeCustomEmoji` entities are parsed and the
+   real sticker thumbnail is fetched and rendered for emoji-only premium messages. Mixed
+   inline custom emoji in regular text still fall back to the Unicode glyph.
+6. **Thumbnail sharpening** is visible on the tested old photo, but not pixel-diffed against the
+   minithumbnail. Add a deterministic screenshot test before claiming it.
+7. **TDLib storage statistics** were not echoed by the probe (`getStorageStatisticsFast`
    did not return in the short receive window); the on-disk directory sizes are the
    evidence used above. A dedicated synchronous query would make this exact.
+
+## Update 2026-12-06: input and scrollbar paging
+
+- Oxigram remaps Ctrl+non-Latin keys in a root `capture-key-pressed` handler and re-dispatches
+  the Latin key with `Window::dispatch_event`. Slint 1.19's public `WindowEvent::KeyPressed`
+  carries only text (no modifiers), so the re-dispatched key arrives without Ctrl and is typed
+  as a character. Mortal therefore implements the same normalization in the vendored winit
+  backend: it tracks the real modifier state and rewrites Ctrl/Meta+letter to the physical
+  Latin key before Slint creates the event. This covers TextInput and LineEdit on Windows and
+  Linux without a second synthetic event.
+- Oxigram asks for older history 1.5 viewports before the top and serializes requests with
+  `history_loading`. Mortal now mirrors the serialization for scrollbar drags: one explicit
+  `scrollbar_paging` request in flight, the next request is issued only after the previous
+  page actually merges. A deliberate drag bypasses the wheel debounce; a normal wheel still
+  uses the 800 ms throttle. This is what makes dragging the thumb actually load messages
+  instead of only moving inside the already loaded window.
+- Oxigram's ListView remains unadopted: the measured backward-jump trace on Mortal's variable
+  rows is still reproducible. The ScrollView window keeps the per-message anchor and applies
+  page merges directionally.

@@ -7,6 +7,8 @@ export struct MessageItem {
     sender_name: string,
     text: string,
     text_columns: int,
+    custom_emoji_ids: [string],
+    custom_emoji_only: bool,
     is_big_emoji: bool,
     big_emoji_size: int,
     big_emoji_width: int,
@@ -85,6 +87,8 @@ export component ConversationView inherits Rectangle {
     in-out property <string> draft_text: "";
     in-out property <int> scroll_token: 0;
     in-out property <bool> follow_bottom: true;
+    in property <bool> window_at_live_end: true;
+    callback jump_to_latest();
     callback send_clicked();
     callback attach_clicked();
     callback profile_clicked();
@@ -96,10 +100,10 @@ export component ConversationView inherits Rectangle {
     callback inline_seek_at(string, float, float, float);
     callback date_preset(int);
     callback row_visible(string);
-    callback row_anchor(string, length);
-    callback scroll_anchor_reset();
+    callback row_anchor(int, string, length, length);
+    callback anchor_settled();
+    callback scroll_state(length, length, length, bool, bool, bool, bool);
     callback composer_paste();
-    callback composer_paste_text(int, int);
     callback composer_check_clipboard();
     callback scrolled_away();
     callback scrolled_near_bottom();
@@ -120,30 +124,87 @@ export component ConversationView inherits Rectangle {
     callback pinned_next();
     callback cancel_edit();
     callback scrolled_near_top();
+    /// Deliberate scrollbar drag: 1 asks for older history, 2 for newer. Rust processes
+    /// this outside the wheel debounce because the UI sends at most one per merged page.
+    callback scrollbar_page(int);
     callback scroll_position(length, length, int);
     callback closed();
 
     background: Theme.bg;
 
     property <bool> pending_bottom: false;
-    property <bool> anchor_pending: false;
-    property <length> anchor_y: 0px;
-    property <length> anchor_height: 0px;
+    // Last content-y that produced a real scroll. Slint's Flickable can emit `scrolled`
+    // every frame while it bounces at the top/bottom with an unchanged content-y; those
+    // frames used to re-arm prefetch forever and block older-page loading.
+    property <length> last_scroll_y: 1px;
     property <length> conversation-content-height: list.content-height;
-    in-out property <int> anchor_capture_token: 0;
+    in-out property <int> capture_token: 0;
+    property <bool> capture_parity: false;
+    property <length> capture_nudge: capture_parity ? 0.0001px : 0px;
+    property <bool> settle_dirty: false;
+    in-out property <string> restore_message_id: "";
+    in-out property <length> restore_offset: 40px;
+    property <bool> restore_active: false;
+    property <bool> restore_row_known: false;
+    property <length> restore_row_y: 0px;
+    property <length> restore_target_y: 0px;
+    property <bool> applying_restore: false;
+    property <int> restore_quiet: 0;
     property <bool> user_scrolling: false;
     property <bool> scrollbar_dragging: false;
-    property <int> prefetch_dir: 0;
-    function apply_anchor() {
-        if (anchor_pending && !scrollbar_dragging) {
-            list.content-y = anchor_y - (list.content-height - anchor_height);
-            anchor_pending = false;
+    property <bool> sb_scrubbing: false;
+    property <float> sb_drag_fraction: 0.0;
+    // Oldest loaded message id at the last page request. The window length stops growing at
+    // the cap, so the oldest id is what tells us a merged page actually arrived.
+    property <string> sb_last_oldest: "";
+    // One in-flight scrollbar page request. The next one is issued from the merge handler,
+    // so repeated pointer moves cannot queue duplicate history requests.
+    property <bool> sb_page_pending: false;
+
+    function request_scrollbar_page() {
+        if (sb_page_pending || messages.length == 0) {
+            return;
+        }
+        if (list.content-y > -800px) {
+            sb_page_pending = true;
+            scrollbar_page(1);
+        } else if (list.content-height + list.content-y - list.visible-height < 500px) {
+            sb_page_pending = true;
+            scrollbar_page(2);
+        }
+    }
+
+    // Restore the viewport by message id and the row's measured position. No row-height
+    // estimates: `restore_row_y` comes from the laid-out row itself. Re-applying the same
+    // anchor on content-height changes keeps the visible message pinned while sender names,
+    // previews or paging above it settle.
+    public function apply_restore() {
+        if (restore_active && restore_row_known && !scrollbar_dragging) {
+            let wanted = max(0px, restore_row_y - restore_offset);
+            let max_scroll = max(0px, list.content-height - list.visible-height);
+            restore_target_y = -min(wanted, max_scroll);
+            applying_restore = true;
+            list.content-y = restore_target_y;
+            applying_restore = false;
         }
     }
     function apply_pending_bottom() {
-        if (pending_bottom && !scrollbar_dragging && !user_scrolling) {
+        if (pending_bottom && !scrollbar_dragging && !user_scrolling && !restore_active) {
+            // The content height can still be 0 when the model property is set. Clearing
+            // pending_bottom then leaves the chat stuck at the oldest row forever.
+            if (list.content-height <= 0px) {
+                return;
+            }
             list.content-y = -max(0px, list.content-height - list.visible-height);
             pending_bottom = false;
+        }
+    }
+    function apply_follow_bottom() {
+        // The first page can be replaced by a larger full window while the chat is in follow
+        // mode. The pending-bottom request was already consumed against the small page, so
+        // without this the viewport stays halfway up the new page.
+        if (follow_bottom && !scrollbar_dragging && !user_scrolling && !restore_active) {
+            list.content-y = -max(0px, list.content-height - list.visible-height);
         }
     }
     scroll_end_timer := Timer {
@@ -151,61 +212,112 @@ export component ConversationView inherits Rectangle {
         running: false;
         triggered => {
             user_scrolling = false;
-            apply_anchor();
             apply_pending_bottom();
+            apply_restore();
+            apply_follow_bottom();
+            scroll_end_timer.running = false;
+            root.scroll_state(list.content-y, list.content-height, list.visible-height, follow_bottom, pending_bottom, user_scrolling, restore_active);
         }
     }
-    prefetch_timer := Timer {
-        interval: 160ms;
+    // The model and content-height are updated in separate layout passes. Re-check the
+    // pending bottom request on the next frame so a chat never stays at the oldest message.
+    apply_bottom_timer := Timer {
+        interval: 32ms;
         running: false;
         triggered => {
-            if (!scrollbar_dragging) {
-                if (prefetch_dir == 1) { scrolled_near_top(); }
-                if (prefetch_dir == 2) { scrolled_near_bottom(); }
-            }
-            prefetch_dir = 0;
+            apply_pending_bottom();
+            apply_follow_bottom();
+            apply_bottom_timer.running = false;
+            root.scroll_state(list.content-y, list.content-height, list.visible-height, follow_bottom, pending_bottom, user_scrolling, restore_active);
         }
     }
-    changed anchor_capture_token => {
-        anchor_y = list.content-y;
-        anchor_height = list.content-height;
-        anchor_pending = true;
+    // Runs continuously at a low frequency. When a scroll or layout change marked the anchor
+    // dirty, nudge the row bindings (capture_parity) and then ask Rust to snapshot the settled
+    // top row. This is an idle 180 ms timer, not a layout workaround.
+    settle_timer := Timer {
+        interval: 180ms;
+        running: true;
+        triggered => {
+            if (restore_active) {
+                apply_restore();
+                restore_quiet += 1;
+                if (restore_quiet >= 3) {
+                    // Keep the anchor pinned while pages/media above it are still changing
+                    // height; release after roughly half a second of quiet so normal scrolling
+                    // takes over again.
+                    restore_active = false;
+                    restore_message_id = "";
+                }
+            }
+            if (settle_dirty && !user_scrolling) {
+                capture_parity = !capture_parity;
+                root.anchor_settled();
+                settle_dirty = false;
+            }
+        }
+    }
+    changed restore_message_id => {
+        restore_active = restore_message_id != "" && !sb_scrubbing;
+        restore_row_known = false;
+        restore_quiet = 0;
+        if (restore_active) {
+            pending_bottom = false;
+        }
+    }
+    changed capture_token => {
+        capture_parity = !capture_parity;
+    }
+    changed restore_offset => {
+        if (restore_active && restore_row_known) { apply_restore(); }
+    }
+    changed restore_row_y => {
+        apply_restore();
+    }
+    changed restore_row_known => {
+        if (restore_row_known) { apply_restore(); }
     }
     changed conversation-content-height => {
-        if (!scrollbar_dragging) {
-            apply_anchor();
+        if (sb_scrubbing) {
+            // Keep the scrollbar thumb under the pointer while a page is merged. At the top
+            // this reveals the newly prepended older page instead of restoring to the old
+            // top row.
+            list.content-y = -sb_drag_fraction
+                * max(0px, list.content-height - list.visible-height);
+            settle_dirty = true;
+            // Holding the thumb at an edge chains page loads: every merged page returns here
+            // and requests the next one until the history is exhausted. One request is in
+            // flight at a time; no timer is used to guess when the page will arrive.
+            if (messages.length > 0 && messages[0].message_id != sb_last_oldest) {
+                sb_last_oldest = messages[0].message_id;
+                sb_page_pending = false;
+                request_scrollbar_page();
+            }
+        } else if (!scrollbar_dragging) {
+            settle_dirty = true;
+            if (restore_active) { restore_quiet = 0; }
             apply_pending_bottom();
+            apply_restore();
+            apply_follow_bottom();
+            root.scroll_state(list.content-y, list.content-height, list.visible-height, follow_bottom, pending_bottom, user_scrolling, restore_active);
         }
     }
     changed scrollbar_dragging => {
         if (!scrollbar_dragging) {
-            apply_anchor();
             apply_pending_bottom();
+            apply_restore();
         }
     }
     changed scroll_token => {
         // Explicit "new message" / initial-load request only.
         pending_bottom = true;
+        restore_active = false;
+        restore_message_id = "";
+        apply_pending_bottom();
+        apply_bottom_timer.running = true;
     }
 
     in-out property <bool> composer_clipboard_has_text: false;
     in-out property <int> focus_token: 0;
-    in-out property <int> composer_caret_request: -1;
-    in-out property <int> jump_index: -1;
-    in-out property <length> jump_offset: 40px;
-    public function scroll_to_row(y: length) {
-        list.content-y = -max(0px, y - jump_offset);
-        follow_bottom = false;
-        jump_index = -1;
-    }
-
-    changed jump_index => {
-        if (jump_index >= 0 && jump_index < messages.length) {
-            follow_bottom = false;
-            list.content-x = 0px;
-        }
-        jump_index = -1;
-    }
 
     date_popup := PopupWindow {
         x: 300px;
@@ -433,22 +545,36 @@ export component ConversationView inherits Rectangle {
 
                 // Infinite scroll towards older history: content-y is 0 at the top.
                 scrolled => {
-                    // Only a real near-bottom position enables follow mode.
-                    follow_bottom = list.content-height + list.content-y - list.visible-height < 24px;
-                    root.scroll_anchor_reset();
+                    // Slint can emit scrolled repeatedly while the Flickable is bouncing at
+                    // a boundary without changing content-y. Do not treat those as scrolls.
+                    let moved = abs(list.content-y - last_scroll_y) > 0.5px;
+                    last_scroll_y = list.content-y;
+                    if (!moved) {
+                        return;
+                    }
+                    // Programmatic anchor restores move content-y too. Do not interpret those
+                    // frames as the user reaching the bottom, or a date jump would flip
+                    // follow_bottom back on and then chase the newest page.
+                    if (!restore_active) {
+                        // Reaching the bottom of an old window must not start chasing the
+                        // newest page. Follow mode is allowed only when this window ends at
+                        // the chat's newest message.
+                        follow_bottom = window_at_live_end
+                            && list.content-height + list.content-y - list.visible-height < 8px;
+                    }
                     root.scroll_position(list.content-y, list.content-height, messages.length);
                     user_scrolling = true;
-                    scroll_end_timer.restart();
-                    if (!scrollbar_dragging) {
-                        // Prefetch after the gesture settles; pages arriving during wheel
-                        // movement must not move the content under the user.
-                        if (messages.length > 0 && list.content-y > -600px) {
-                            prefetch_dir = 1;
-                            prefetch_timer.restart();
-                        }
-                        if (list.content-height + list.content-y - list.visible-height < 320px) {
-                            prefetch_dir = 2;
-                            prefetch_timer.restart();
+                    settle_dirty = true;
+                    root.scroll_state(list.content-y, list.content-height, list.visible-height, follow_bottom, pending_bottom, user_scrolling, restore_active);
+                    if (scroll_end_timer.running) { scroll_end_timer.restart(); } else { scroll_end_timer.running = true; }
+                    if (!restore_active && (!scrollbar_dragging || sb_scrubbing)) {
+                        // Load the next page directly at the edge. The core rate-limits
+                        // requests (800 ms) and deduplicates pages; there is no timer to
+                        // miss or restart.
+                        if (messages.length > 0 && list.content-y > -800px) {
+                            scrolled_near_top();
+                        } else if (list.content-height + list.content-y - list.visible-height < 500px) {
+                            scrolled_near_bottom();
                         }
                     }
                 }
@@ -460,14 +586,15 @@ export component ConversationView inherits Rectangle {
                     width: 100%;
                     clip: true;
                     property <bool> row-visible: false;
-                    property <length> scroll-watch: list.content-y;
+                    property <length> scroll-watch: list.content-y + root.capture_nudge;
                     property <length> pos-watch: self.y;
+                    property <bool> restore-match: item.message_id == root.restore_message_id;
                     function update-row-visibility() {
                         let top = -list.content-y;
                         let visible = self.y + self.height > top
                             && self.y < top + list.visible-height;
                         if (visible) {
-                            root.row_anchor(item.message_id, self.y + list.content-y);
+                            root.row_anchor(index, item.message_id, self.y + list.content-y, list.content-y);
                             if (!row-visible) {
                                 row-visible = true;
                                 root.row_visible(item.message_id);
@@ -476,14 +603,20 @@ export component ConversationView inherits Rectangle {
                             row-visible = false;
                         }
                     }
-                    changed scroll-watch => { update-row-visibility(); }
-                    changed pos-watch => { update-row-visibility(); }
-                    property <int> jump-marker: root.jump_index;
-                    changed jump-marker => {
-                        if (jump-marker == index) {
-                            root.scroll_to_row(self.y);
+                    function note_restore_position() {
+                        if (restore-match) {
+                            root.restore_row_y = self.y;
+                            root.restore_row_known = true;
+                            root.apply_restore();
                         }
                     }
+                    init => { note_restore_position(); }
+                    changed scroll-watch => { update-row-visibility(); }
+                    changed pos-watch => {
+                        update-row-visibility();
+                        note_restore_position();
+                    }
+                    changed restore-match => { note_restore_position(); }
 
                     // New rows fade in instead of popping in abruptly. `reveal` starts false
                     // only for freshly appended messages; Rust flips it one frame later so
@@ -1273,34 +1406,94 @@ export component ConversationView inherits Rectangle {
                 }
             }
 
-            // Visible custom scrollbar (the standard ListView scrollbar is hidden by the style).
+            // Scrollbar over the loaded window. Dragging it moves the viewport smoothly; when
+            // it reaches an edge the next history page is requested directly.
+            property <length> sb_thumb_h: max(26px, list.visible-height * list.visible-height / max(1px, list.content-height));
+            property <length> sb_thumb_y: max(0px, min(
+                list.visible-height - sb_thumb_h,
+                (-list.content-y) / max(1px, list.content-height - list.visible-height)
+                    * (list.visible-height - sb_thumb_h),
+            ));
+            property <length> sb_grab: 0px;
+
             if list.content-height > list.visible-height: Rectangle {
                 width: 5px;
-                height: max(26px, list.visible-height * list.visible-height / list.content-height);
+                height: sb_thumb_h;
                 x: parent.width - 7px;
-                y: max(0px, (-list.content-y) / list.content-height * list.visible-height);
+                y: sb_thumb_y;
                 border-radius: 3px;
                 background: Theme.accent;
                 opacity: 0.65;
             }
 
-            // Clicking/dragging the scrollbar track jumps through history.
             if list.content-height > list.visible-height: track := TouchArea {
                 x: parent.width - 12px;
                 width: 12px;
                 height: 100%;
                 pointer-event(pe) => {
                     if (pe.kind == PointerEventKind.down) {
+                        let on_thumb = track.mouse-y >= sb_thumb_y
+                            && track.mouse-y <= sb_thumb_y + sb_thumb_h;
+                        sb_grab = on_thumb
+                            ? track.mouse-y - sb_thumb_y
+                            : sb_thumb_h / 2;
                         scrollbar_dragging = true;
-                        prefetch_dir = 0;
+                        sb_scrubbing = true;
+                        restore_active = false;
+                        restore_message_id = "";
+                        // Grabbing the scrollbar takes manual control: never follow the live
+                        // end while the thumb is held, and drop a queued jump to the bottom.
+                        follow_bottom = false;
+                        pending_bottom = false;
+                        sb_last_oldest = messages.length > 0 ? messages[0].message_id : "";
+                        sb_page_pending = false;
                         user_scrolling = true;
-                        list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                        let fraction = clamp(
+                            (track.mouse-y - sb_grab) / max(1px, list.visible-height - sb_thumb_h),
+                            0.0,
+                            1.0,
+                        );
+                        sb_drag_fraction = fraction;
+                        list.content-y = -fraction * max(0px, list.content-height - list.visible-height);
+                        // Programmatic content-y does not always emit `scrolled`, so request
+                        // the page for an edge grab right here. Holding then chains through
+                        // the content-height handler as pages merge.
+                        request_scrollbar_page();
                     } else if (pe.kind == PointerEventKind.move && track.pressed) {
-                        list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                        let fraction = clamp(
+                            (track.mouse-y - sb_grab) / max(1px, list.visible-height - sb_thumb_h),
+                            0.0,
+                            1.0,
+                        );
+                        sb_drag_fraction = fraction;
+                        list.content-y = -fraction * max(0px, list.content-height - list.visible-height);
+                        request_scrollbar_page();
                     } else if (pe.kind == PointerEventKind.up) {
-                        list.content-y = -(track.mouse-y / list.visible-height) * list.content-height;
+                        let fraction = clamp(
+                            (track.mouse-y - sb_grab) / max(1px, list.visible-height - sb_thumb_h),
+                            0.0,
+                            1.0,
+                        );
+                        sb_drag_fraction = fraction;
+                        list.content-y = -fraction * max(0px, list.content-height - list.visible-height);
+                        sb_scrubbing = false;
+                        restore_message_id = "";
+                        follow_bottom = window_at_live_end
+                            && list.content-height + list.content-y - list.visible-height < 8px;
                         scrollbar_dragging = false;
-                        scroll_end_timer.restart();
+                        // The stable anchor is normally snapshotted after the settle timer.
+                        // A page that was still in flight can land first and restore the
+                        // pre-drag row, so capture the released viewport immediately.
+                        user_scrolling = false;
+                        settle_dirty = false;
+                        root.anchor_settled();
+                        // One page per drag is enough after release; if that request was
+                        // still in flight the merge handler already owns the next one.
+                        if (!sb_page_pending) {
+                            request_scrollbar_page();
+                        }
+                        sb_page_pending = false;
+                        if (scroll_end_timer.running) { scroll_end_timer.restart(); } else { scroll_end_timer.running = true; }
                     }
                 }
             }
@@ -1326,8 +1519,7 @@ export component ConversationView inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     clicked => {
-                        list.content-y = -1000000px;
-                        follow_bottom = true;
+                        jump_to_latest();
                     }
                 }
             }
@@ -1405,7 +1597,6 @@ export component ConversationView inherits Rectangle {
                     clip: true;
                     property <length> composer-scroll: 0px;
                     property <int> focus-request: root.focus_token;
-                    property <int> caret-request: root.composer_caret_request;
                     // Hidden Text measures the wrapped draft at the same width/font. This is
                     // Slint's own text layout, used only to give TextInput its full content
                     // height; the composer clips it and scrolls the cursor into view.
@@ -1468,11 +1659,10 @@ export component ConversationView inherits Rectangle {
                         key-pressed(event) => {
                             if (event.modifiers.control || event.modifiers.meta) {
                                 if (event.text == "v" || event.text == "V" || event.text == "\u{0016}") {
+                                    // The Rust callback only sends a clipboard image; the
+                                    // TextInput handles text/selection/undo itself.
                                     composer_paste();
-                                    composer_paste_text(
-                                        composer_input.cursor-position-byte-offset,
-                                        composer_input.anchor-position-byte-offset,
-                                    );
+                                    composer_input.paste();
                                     return accept;
                                 }
                                 if (event.text == "c" || event.text == "C" || event.text == "\u{0003}") {
@@ -1545,10 +1735,8 @@ export component ConversationView inherits Rectangle {
                                     compact: true;
                                     enabled: root.composer_clipboard_has_text;
                                     clicked => {
-                                        composer_paste_text(
-                                            composer_input.cursor-position-byte-offset,
-                                            composer_input.anchor-position-byte-offset,
-                                        );
+                                        composer_paste();
+                                        composer_input.paste();
                                         composer_menu.close();
                                         composer_input.focus();
                                     }
@@ -1569,13 +1757,6 @@ export component ConversationView inherits Rectangle {
 
                     init => { composer_input.focus(); }
                     changed focus-request => { composer_input.focus(); }
-                    changed caret-request => {
-                        if (caret-request >= 0) {
-                            composer_input.set-selection-offsets(caret-request, caret-request);
-                            composer_input.focus();
-                            root.composer_caret_request = -1;
-                        }
-                    }
                 }
                 IconButton {
                     icon: "send";
@@ -1587,6 +1768,9 @@ export component ConversationView inherits Rectangle {
         }
     }
 }
+
+
+
 
 
 

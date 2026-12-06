@@ -1,6 +1,12 @@
 /target
 /dist-linux
 /dist-win
+/dist-win-natural
+/src/private_credentials.rs
+/Mortal
+/mortal.exe
+/*.dll
+/build-info.txt
 /mpv-win/*.dll
 /tdlib/bin
 *.tar.gz

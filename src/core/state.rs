@@ -12,8 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::telegram::{ChatSummary, Message};
 
-/// Bound the data window per open chat. The UI also trims its model to this number.
-pub const MAX_OPEN_MESSAGES: usize = 100;
+/// Bound the data window per open chat. The window must be meaningfully larger than an older
+/// page (40) plus the range the user can be reading inside the previous window, otherwise
+/// prepending old history would evict the very anchor row the viewport is restored against.
+pub const MAX_OPEN_MESSAGES: usize = 160;
 
 pub struct AppState {
     pub chat_list: Vec<ChatSummary>,
@@ -23,6 +25,10 @@ pub struct AppState {
     /// visible gets swept by `evict_hidden`.
     open_chats: HashMap<i64, Vec<Message>>,
     currently_visible_chat: Option<i64>,
+    /// Whether the open window currently ends at the chat's newest message. New live messages
+    /// are appended only then; a historical window must page forward explicitly or it would
+    /// leave a gap and make `newest_loaded_id` skip the unloaded range.
+    open_at_live_end: Option<bool>,
     /// Sender-id -> display name, resolved lazily (see telegram::messages) and kept small -
     /// this is the one thing that's fine to keep for the whole session, it's tiny.
     user_names: HashMap<i64, String>,
@@ -42,6 +48,7 @@ impl AppState {
             chat_list: Vec::new(),
             open_chats: HashMap::new(),
             currently_visible_chat: None,
+            open_at_live_end: None,
             user_names: HashMap::new(),
             last_notified: HashMap::new(),
             last_global_notify: None,
@@ -75,8 +82,20 @@ impl AppState {
     }
 
     /// Call when the user opens a chat. Evicts every other chat's message cache first.
-    pub fn open_chat(&mut self, chat_id: i64, first_page: Vec<Message>) {
+    pub fn open_chat(&mut self, chat_id: i64, mut first_page: Vec<Message>) {
         self.evict_hidden(Some(chat_id));
+        if first_page.len() > MAX_OPEN_MESSAGES {
+            let excess = first_page.len() - MAX_OPEN_MESSAGES;
+            first_page.drain(0..excess);
+        }
+        let last = first_page.last().map(|m| m.id).unwrap_or(0);
+        let chat_last = self
+            .chat_list
+            .iter()
+            .find(|c| c.id == chat_id)
+            .map(|c| c.last_message_id)
+            .unwrap_or(0);
+        self.open_at_live_end = Some(chat_last == 0 || last >= chat_last);
         self.open_chats.insert(chat_id, first_page);
         self.currently_visible_chat = Some(chat_id);
     }
@@ -89,11 +108,19 @@ impl AppState {
         self.open_chats.remove(&chat_id);
         if self.currently_visible_chat == Some(chat_id) {
             self.currently_visible_chat = None;
+            self.open_at_live_end = None;
         }
     }
 
     /// Prepends an older page (from scrolling up) to a chat already open.
     pub fn prepend_older(&mut self, chat_id: i64, mut older: Vec<Message>) {
+        let chat_last = self
+            .chat_list
+            .iter()
+            .find(|c| c.id == chat_id)
+            .map(|c| c.last_message_id)
+            .unwrap_or(0);
+        let mut live = None;
         if let Some(messages) = self.open_chats.get_mut(&chat_id) {
             older.extend(std::mem::take(messages));
             older.sort_by_key(|m| (m.date_unix, m.id));
@@ -101,13 +128,33 @@ impl AppState {
             if older.len() > MAX_OPEN_MESSAGES {
                 older.truncate(MAX_OPEN_MESSAGES);
             }
+            let last = older.last().map(|m| m.id).unwrap_or(0);
+            // With no chat-list entry (shared chat opened from a profile/search) we cannot
+            // prove the window reaches the newest message; keep the previous live-end flag
+            // instead of treating an unknown as live and appending across a gap.
+            if chat_last > 0 {
+                live = Some(last >= chat_last);
+            }
             *messages = older;
+        }
+        if let Some(live) = live {
+            self.open_at_live_end = Some(live);
         }
     }
 
     /// Replaces the in-memory page after a search jump loads a window around another message.
     pub fn replace_messages(&mut self, chat_id: i64, messages: Vec<Message>) {
         if self.currently_visible_chat == Some(chat_id) {
+            let last = messages.last().map(|m| m.id).unwrap_or(0);
+            let chat_last = self
+                .chat_list
+                .iter()
+                .find(|c| c.id == chat_id)
+                .map(|c| c.last_message_id)
+                .unwrap_or(0);
+            // A search/date/pinned jump is historical by definition. Do not treat an
+            // unknown chat-list entry as live: the bottom button reloads the latest page.
+            self.open_at_live_end = Some(chat_last > 0 && last >= chat_last);
             self.open_chats.insert(chat_id, messages);
         }
     }
@@ -125,11 +172,16 @@ impl AppState {
     pub fn append_new(&mut self, chat_id: i64, message: Message) {
         // Only the open chat keeps messages in memory; otherwise a busy account would grow
         // `open_chats` with every incoming message from every chat and never evict it.
-        if self.currently_visible_chat == Some(chat_id) {
+        // A historical window must not get a present-day message appended: it would create a
+        // gap and advance `newest_loaded_id` past the unloaded range.
+        if self.currently_visible_chat == Some(chat_id) && self.open_at_live_end == Some(true) {
             let messages = self.open_chats.entry(chat_id).or_default();
             messages.push(message);
-            if messages.len() > MAX_OPEN_MESSAGES {
-                let excess = messages.len() - MAX_OPEN_MESSAGES;
+            // Do not trim at MAX_OPEN_MESSAGES while the user may be reading old history:
+            // dropping the oldest rows moves the pixels above the saved anchor and makes an
+            // exact reopen impossible. A generous live cap still bounds a very busy chat.
+            if messages.len() > MAX_OPEN_MESSAGES * 2 {
+                let excess = messages.len() - MAX_OPEN_MESSAGES * 2;
                 messages.drain(0..excess);
             }
         }
@@ -196,6 +248,12 @@ impl AppState {
 
     /// Appends a newer page loaded after a pinned-message jump.
     pub fn append_newer(&mut self, chat_id: i64, mut newer: Vec<Message>) {
+        let chat_last = self
+            .chat_list
+            .iter()
+            .find(|c| c.id == chat_id)
+            .map(|c| c.last_message_id)
+            .unwrap_or(0);
         if let Some(messages) = self.open_chats.get_mut(&chat_id) {
             messages.append(&mut newer);
             messages.sort_by_key(|m| (m.date_unix, m.id));
@@ -203,6 +261,10 @@ impl AppState {
             if messages.len() > MAX_OPEN_MESSAGES {
                 let excess = messages.len() - MAX_OPEN_MESSAGES;
                 messages.drain(0..excess);
+            }
+            let last = messages.last().map(|m| m.id).unwrap_or(0);
+            if chat_last > 0 {
+                self.open_at_live_end = Some(last >= chat_last);
             }
         }
     }
@@ -328,6 +390,8 @@ mod tests {
             is_deleted: false,
             sender_user_id: None,
             sender_chat_id: None,
+            custom_emoji_ids: Vec::new(),
+            custom_emoji_only: false,
         }
     }
 
@@ -347,5 +411,79 @@ mod tests {
 
         state.open_chat(3, Vec::new());
         assert!(!state.should_notify(&message(3, false, now)), "open chat");
+    }
+
+    #[test]
+    fn prepending_history_keeps_the_old_boundary_in_the_window() {
+        let mut state = AppState::new();
+        let first_page: Vec<Message> = (1000..1160)
+            .map(|id| {
+                let mut m = message(1, false, id);
+                m.id = id;
+                m
+            })
+            .collect();
+        state.open_chat(1, first_page);
+        let older: Vec<Message> = (960..1000)
+            .map(|id| {
+                let mut m = message(1, false, id);
+                m.id = id;
+                m
+            })
+            .collect();
+        state.prepend_older(1, older);
+        let window = state.messages_for(1);
+        assert_eq!(window.len(), MAX_OPEN_MESSAGES);
+        assert!(
+            window.iter().any(|m| m.id == 1000),
+            "the row where the user was reading must survive the window trim"
+        );
+        assert_eq!(window.first().map(|m| m.id), Some(960));
+    }
+
+    fn numbered(chat_id: i64, ids: std::ops::Range<i64>) -> Vec<Message> {
+        ids.map(|id| {
+            let mut m = message(chat_id, false, id);
+            m.id = id;
+            m
+        })
+        .collect()
+    }
+
+    #[test]
+    fn historical_window_ignores_live_messages() {
+        let mut state = AppState::new();
+        let mut summary = chat(1, false);
+        summary.last_message_id = 2_000;
+        state.set_chat_list(vec![summary]);
+
+        // A search/date jump loads a window that does not reach the newest message.
+        state.open_chat(1, numbered(1, 1_000..1_160));
+        state.replace_messages(1, numbered(1, 1_000..1_160));
+        assert!(!state.open_at_live_end.unwrap_or(true));
+
+        let mut live = message(1, false, 2_000);
+        live.id = 2_000;
+        state.append_new(1, live);
+        assert_eq!(state.messages_for(1).last().map(|m| m.id), Some(1_159));
+
+        // Paging older must not turn an unknown/obsolete window into a live one.
+        state.prepend_older(1, numbered(1, 960..1_000));
+        assert!(!state.open_at_live_end.unwrap_or(true));
+    }
+
+    #[test]
+    fn unknown_chat_summary_stays_historical_after_prepend() {
+        let mut state = AppState::new();
+        // A shared chat can be opened before it exists in the lazy chat list.
+        state.open_chat(1, numbered(1, 1_160..1_200));
+        state.replace_messages(1, numbered(1, 1_000..1_160));
+        assert!(!state.open_at_live_end.unwrap_or(true));
+
+        state.prepend_older(1, numbered(1, 960..1_000));
+        assert!(
+            !state.open_at_live_end.unwrap_or(true),
+            "a missing chat-list entry must not be treated as the live end"
+        );
     }
 }

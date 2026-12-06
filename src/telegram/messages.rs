@@ -20,6 +20,10 @@ use crate::cache::lru::ByteBoundedLru;
 use crate::platform::files;
 
 pub const PAGE_SIZE: i32 = 100;
+/// Older pages are intentionally smaller than the bounded open window. Prepending half a
+/// window keeps the visible anchor inside the 100-message window after the newest rows are
+/// dropped; a full 100+100 merge would evict the very message the user is looking at.
+pub const OLDER_PAGE_LIMIT: i32 = 40;
 
 #[derive(Debug, Clone)]
 pub struct Message {
@@ -72,6 +76,11 @@ pub struct Message {
     pub is_deleted: bool,
     pub sender_user_id: Option<i64>,
     pub sender_chat_id: Option<i64>,
+    /// Custom emoji entities in document order (TDLib `textEntityTypeCustomEmoji`).
+    pub custom_emoji_ids: Vec<i64>,
+    /// True when the message consists only of custom emoji (and whitespace), so the large
+    /// bubble-free renderer can use the real TDLib artwork.
+    pub custom_emoji_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +100,11 @@ pub struct Messages {
     /// Keyed by (chat_id, message_id), never by TDLib file id: a file id can be reused for
     /// different media after TDLib recreates its local file database.
     photo_thumbs: Arc<Mutex<ByteBoundedLru<(i64, i64), DecodedImage>>>,
+    /// Real custom-emoji thumbnails keyed by TDLib `custom_emoji_id` (global, not per chat).
+    custom_emojis: Arc<Mutex<ByteBoundedLru<i64, DecodedImage>>>,
+    /// Last `total_count` reported by TDLib for each chat's history. Used to avoid painting a
+    /// one-message page while TDLib is still opening the chat.
+    chat_totals: Arc<Mutex<HashMap<i64, i64>>>,
 }
 
 impl Messages {
@@ -101,6 +115,8 @@ impl Messages {
             user_names: Arc::new(Mutex::new(HashMap::new())),
             chat_names: Arc::new(Mutex::new(HashMap::new())),
             photo_thumbs: Arc::new(Mutex::new(ByteBoundedLru::new(48 * 1024 * 1024))),
+            custom_emojis: Arc::new(Mutex::new(ByteBoundedLru::new(8 * 1024 * 1024))),
+            chat_totals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -109,6 +125,10 @@ impl Messages {
     pub fn set_page_size(&self, size: i32) {
         self.page_size
             .store(size.clamp(20, 500), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn page_size(&self) -> i32 {
+        self.page_size.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Download and decode a photo/video thumbnail (~320px) through TDLib. Cached by the
@@ -192,6 +212,88 @@ impl Messages {
             }
         }
         None
+    }
+
+    /// Fetch the static thumbnail TDLib exposes for a premium custom emoji. Custom emoji files
+    /// can be TGS/WebM Lottie animations; the thumbnail is a static WebP/PNG that Slint can
+    /// paint in the large-emoji row without pulling a Lottie runtime into the app.
+    pub async fn load_custom_emoji(&self, custom_emoji_id: i64) -> Option<DecodedImage> {
+        if let Some(cached) = self
+            .custom_emojis
+            .lock()
+            .unwrap()
+            .get(&custom_emoji_id)
+            .cloned()
+        {
+            return Some(cached);
+        }
+        let resp = self
+            .client
+            .call(
+                "getCustomEmojiStickers",
+                json!({ "custom_emoji_ids": [custom_emoji_id] }),
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()?;
+        if resp.get("@type").and_then(Value::as_str) == Some("error") {
+            log::debug!("getCustomEmojiStickers({custom_emoji_id}) failed: {resp}");
+            return None;
+        }
+        let sticker = resp
+            .get("stickers")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())?;
+        let mut decoded = None;
+        if let Some(file_id) = sticker
+            .get("thumbnail")
+            .and_then(|t| t.get("file"))
+            .and_then(|f| f.get("id"))
+            .and_then(Value::as_i64)
+        {
+            let file_id = file_id as i32;
+            if let Ok(download) = self
+                .client
+                .call(
+                    "downloadFile",
+                    json!({
+                        "file_id": file_id,
+                        "priority": 32,
+                        "offset": 0,
+                        "limit": 0,
+                        "synchronous": true,
+                    }),
+                    Duration::from_secs(60),
+                )
+                .await
+            {
+                if let Some(path) = download
+                    .get("local")
+                    .and_then(|l| l.get("path"))
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
+                {
+                    if let Ok(bytes) = tokio::fs::read(path).await {
+                        decoded = decode_image_bytes(&bytes);
+                    }
+                }
+            }
+        }
+        if decoded.is_none() {
+            decoded = sticker
+                .get("minithumbnail")
+                .and_then(|t| t.get("data"))
+                .and_then(Value::as_str)
+                .and_then(decode_base64_image);
+        }
+        if let Some(image) = &decoded {
+            self.custom_emojis.lock().unwrap().put(
+                custom_emoji_id,
+                image.clone(),
+                image.rgba8.len(),
+            );
+        }
+        decoded
     }
 
     /// Download the full-size photo into TDLib's local file cache without decoding it.
@@ -282,9 +384,64 @@ impl Messages {
             .unwrap_or(lo)
     }
 
+    pub fn total_count(&self, chat_id: i64) -> i64 {
+        self.chat_totals
+            .lock()
+            .unwrap()
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// First page for a chat: the most recent `PAGE_SIZE` messages.
     pub async fn load_latest(&self, chat_id: i64) -> Result<Vec<Message>, String> {
         self.load_page(chat_id, 0, 0).await
+    }
+
+    /// Like `load_latest`, but waits briefly for TDLib to finish opening the chat. TDLib often
+    /// answers the first `getChatHistory` with the single locally known message, then 51, then
+    /// the full page. Painting that first message and immediately replacing it made the whole
+    /// conversation visibly jump. Wait until the page is at least a screenful or has reached the
+    /// chat's reported total count, with a hard 1.5 s cap.
+    pub async fn load_latest_for_open(&self, chat_id: i64) -> Result<Vec<Message>, String> {
+        let mut best = self.load_latest(chat_id).await?;
+        let mut last_total = self
+            .chat_totals
+            .lock()
+            .unwrap()
+            .get(&chat_id)
+            .copied()
+            .unwrap_or(0);
+        if best.len() >= self.page_size() as usize {
+            return Ok(best);
+        }
+        for _ in 0..5 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let Ok(page) = self.load_latest(chat_id).await else {
+                break;
+            };
+            if page.len() > best.len() {
+                best = page;
+            }
+            let total = self
+                .chat_totals
+                .lock()
+                .unwrap()
+                .get(&chat_id)
+                .copied()
+                .unwrap_or(0);
+            if total > 0 && best.len() as i64 >= total && total <= 10 {
+                break;
+            }
+            // Require one stable total probe before accepting a page. TDLib often reports
+            // total=51 for a 100-message chat first; breaking there left the first paint at 51
+            // and then visibly replaced it with 100.
+            if best.len() >= 20 && total > 0 && total == last_total && best.len() as i64 >= total {
+                break;
+            }
+            last_total = total;
+        }
+        Ok(best)
     }
 
     /// Next page older than `oldest_loaded_message_id` (pass the smallest `id` you currently
@@ -304,34 +461,24 @@ impl Messages {
         chat_id: i64,
         newest_loaded_message_id: i64,
     ) -> Result<Vec<Message>, String> {
-        // TDLib can only page backwards. Start from the real latest page (from_message_id = 0,
-        // offset = 0), then walk older until we reach the newest already-loaded message. This
-        // fills the entire gap below a pin jump without relying on a possibly deleted
-        // chat.last_message.id.
-        let mut cursor = 0;
-        let mut collected: Vec<Message> = Vec::new();
-        for _ in 0..20 {
-            if cursor > 0 && cursor <= newest_loaded_message_id {
-                break;
-            }
-            let page = self.load_page(chat_id, cursor, 0).await?;
-            if page.is_empty() {
-                break;
-            }
-            let oldest = page.first().map(|m| m.id).unwrap_or(0);
-            for message in page {
-                if message.id > newest_loaded_message_id {
-                    collected.push(message);
-                }
-            }
-            if oldest <= newest_loaded_message_id || oldest == 0 || oldest == cursor {
-                break;
-            }
-            cursor = oldest;
+        if newest_loaded_message_id == 0 {
+            return Ok(Vec::new());
         }
-        collected.sort_by_key(|m| (m.date_unix, m.id));
-        collected.dedup_by_key(|m| m.id);
-        Ok(collected)
+        // TDLib's getChatHistory supports a negative offset: from the given message it also
+        // returns `-offset` newer messages. Paging forward this way keeps a date-jump window
+        // local instead of walking from the latest message and then throwing the old window
+        // away (which used to dump the user at the bottom of the chat).
+        let limit = OLDER_PAGE_LIMIT;
+        let page = self
+            .load_page(chat_id, newest_loaded_message_id, -(limit - 1))
+            .await?;
+        let mut newer: Vec<Message> = page
+            .into_iter()
+            .filter(|message| message.id > newest_loaded_message_id)
+            .collect();
+        newer.sort_by_key(|m| (m.date_unix, m.id));
+        newer.dedup_by_key(|m| m.id);
+        Ok(newer)
     }
 
     async fn load_page(
@@ -345,6 +492,12 @@ impl Messages {
         // the "one message until I re-enter the chat" bug. Keep the largest answer from a few
         // short retries; for real one-message chats this only costs a quarter second.
         let mut best: Vec<Message> = Vec::new();
+        let mut limit = self
+            .page_size
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if from_message_id != 0 {
+            limit = limit.min(OLDER_PAGE_LIMIT);
+        }
         for attempt in 0..5 {
             let resp = self
                 .client
@@ -354,9 +507,7 @@ impl Messages {
                         "chat_id": chat_id,
                         "from_message_id": from_message_id,
                         "offset": offset,
-                        "limit": self
-                            .page_size
-                            .load(std::sync::atomic::Ordering::Relaxed),
+                        "limit": limit,
                         "only_local": false,
                     }),
                     std::time::Duration::from_secs(15),
@@ -389,6 +540,12 @@ impl Messages {
                 }
             }
             let total = resp.get("total_count").and_then(Value::as_i64).unwrap_or(0);
+            if total > 0 {
+                self.chat_totals
+                    .lock()
+                    .unwrap()
+                    .insert(chat_id, total);
+            }
             log::debug!(
                 "history chat {chat_id} from {from_message_id}: got {} (total {total})",
                 page.len()
@@ -396,10 +553,12 @@ impl Messages {
             if page.len() > best.len() {
                 best = page;
             }
-            // 20 messages is enough to fill a screen and make scrolling feel natural; for a
-            // genuinely tiny chat this costs a couple of short retries, but never another
-            // "re-enter the chat" dance.
-            if from_message_id != 0 || best.len() >= 20 {
+            // A fresh chat can get a locally-known partial page even though the server has
+            // more history. Keep retrying until the page is full or TDLib's total_count says
+            // we already have everything; breaking at 20 used to leave the window at 51/100.
+            let complete = best.len() >= limit as usize
+                || (total > 0 && best.len() >= total as usize);
+            if from_message_id != 0 || complete {
                 break;
             }
             if attempt < 4 {
@@ -1531,6 +1690,76 @@ fn resample_waveform(samples: &[i32], target: usize) -> Vec<i32> {
         .collect()
 }
 
+/// Read `formattedText.entities` and collect TDLib custom-emoji ids in document order.
+/// Also reports whether every non-whitespace UTF-16 unit is covered by a custom emoji entity,
+/// which is what enables the large emoji renderer for premium emoji-only messages.
+fn parse_custom_emoji_info(formatted: Option<&Value>) -> (Vec<i64>, bool) {
+    let Some(formatted) = formatted else {
+        return (Vec::new(), false);
+    };
+    let Some(text) = formatted.get("text").and_then(Value::as_str) else {
+        return (Vec::new(), false);
+    };
+    let Some(entities) = formatted.get("entities").and_then(Value::as_array) else {
+        return (Vec::new(), false);
+    };
+
+    let mut ranges = Vec::new();
+    for entity in entities {
+        let Some(kind) = entity
+            .get("type")
+            .and_then(|t| t.get("@type"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if kind != "textEntityTypeCustomEmoji" {
+            continue;
+        }
+        let Some(id) = entity
+            .get("type")
+            .and_then(|t| t.get("custom_emoji_id"))
+            .and_then(Value::as_i64)
+        else {
+            continue;
+        };
+        let offset = entity.get("offset").and_then(Value::as_i64).unwrap_or(-1);
+        let length = entity.get("length").and_then(Value::as_i64).unwrap_or(0);
+        if offset >= 0 && length > 0 {
+            ranges.push((offset as usize, length as usize, id));
+        }
+    }
+    if ranges.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let units = text.encode_utf16().count();
+    let mut covered = vec![false; units];
+    for &(offset, length, _) in &ranges {
+        for unit in offset..offset.saturating_add(length).min(units) {
+            covered[unit] = true;
+        }
+    }
+    let mut only = true;
+    let mut cursor = 0usize;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if !ch.is_whitespace() {
+            for unit in cursor..cursor + width {
+                if unit >= units || !covered[unit] {
+                    only = false;
+                    break;
+                }
+            }
+        }
+        cursor += width;
+        if !only {
+            break;
+        }
+    }
+    (ranges.into_iter().map(|(_, _, id)| id).collect(), only)
+}
+
 pub fn parse_message(chat_id: i64, raw: &Value) -> Option<Message> {
     let id = raw.get("id").and_then(Value::as_i64)?;
     let date_unix = raw.get("date").and_then(Value::as_i64).unwrap_or(0);
@@ -1555,6 +1784,14 @@ pub fn parse_message(chat_id: i64, raw: &Value) -> Option<Message> {
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)
         .unwrap_or("");
+
+    let formatted_for_emoji = if content_type == "messageText" {
+        content.get("text")
+    } else {
+        content.get("caption")
+    };
+    let (custom_emoji_ids, custom_emoji_only) =
+        parse_custom_emoji_info(formatted_for_emoji);
 
     let (text, photo, photo_file_id, thumb_file_id) = match content_type {
         "messageText" => (
@@ -1978,6 +2215,8 @@ pub fn parse_message(chat_id: i64, raw: &Value) -> Option<Message> {
             .get("sender_id")
             .and_then(|s| s.get("chat_id"))
             .and_then(Value::as_i64),
+        custom_emoji_ids,
+        custom_emoji_only,
     })
 }
 
@@ -2269,6 +2508,48 @@ mod wrapper_tests {
         assert!(message.is_document);
         assert_eq!(message.media_kind, "document");
     }
+
+    #[test]
+    fn custom_emoji_only_message_keeps_tdlib_ids() {
+        let raw = raw_message(json!({
+            "@type": "messageText",
+            "text": {
+                "text": "\u{1F600}",
+                "entities": [{
+                    "offset": 0,
+                    "length": 2,
+                    "type": {
+                        "@type": "textEntityTypeCustomEmoji",
+                        "custom_emoji_id": 5123456789i64
+                    }
+                }]
+            }
+        }));
+        let message = parse_message(1, &raw).expect("custom emoji message parses");
+        assert_eq!(message.custom_emoji_ids, vec![5123456789i64]);
+        assert!(message.custom_emoji_only);
+    }
+
+    #[test]
+    fn inline_custom_emoji_is_collected_but_not_big_emoji_only() {
+        let raw = raw_message(json!({
+            "@type": "messageText",
+            "text": {
+                "text": "hi \u{1F600}",
+                "entities": [{
+                    "offset": 3,
+                    "length": 2,
+                    "type": {
+                        "@type": "textEntityTypeCustomEmoji",
+                        "custom_emoji_id": 7
+                    }
+                }]
+            }
+        }));
+        let message = parse_message(1, &raw).expect("message parses");
+        assert_eq!(message.custom_emoji_ids, vec![7]);
+        assert!(!message.custom_emoji_only);
+    }
 }
 
 #[cfg(test)]
@@ -2364,3 +2645,4 @@ mod waveform_tests {
         assert!(a.iter().all(|v| (4..=31).contains(v)));
     }
 }
+

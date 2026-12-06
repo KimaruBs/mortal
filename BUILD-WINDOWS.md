@@ -40,8 +40,12 @@ or download them:
 .\fetch-win-deps.ps1 `
   -TdjsonUrl https://example.invalid/tdjson.dll `
   -MpvUrl https://example.invalid/libmpv-2.dll `
-  -OpenSslZipUrl https://example.invalid/openssl-win64.zip
+  -OpenSslZipUrl https://example.invalid/openssl-win64.zip `
+  -ZlibUrl https://example.invalid/libz.dll
 ```
+
+`libz.dll` is also picked up automatically if the OpenSSL bundle contains it; otherwise
+pass `-ZlibUrl` or copy it next to the other runtime DLLs.
 
 The expected locations are:
 
@@ -83,13 +87,21 @@ The script sets:
 - `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER`
 - `WINDRES`
 - `TDJSON_LIB_DIR=tdlib\lib`
+- optional `MORTAL_API_ID` / `MORTAL_API_HASH` from the process environment, or the local
+  `src/private_credentials.rs` source file (gitignored), baking the credentials into this
+  build. A public checkout only has `src/private_credentials.example.rs`; do not publish a
+  binary built with your personal credentials.
 
 ## Notes
 
 - `rusqlite` builds bundled SQLite through the MinGW C compiler.
 - Keep `tdlib\lib\libtdjson.dll.a` and `mpv-win\libmpv.dll.a`; they are small
   import libraries and make the native link deterministic.
+- Older revisions accidentally tracked a text stub named `tdlib\lib\libpthread.a`.
+  `build-windows.ps1` detects and removes it; the real `libpthread.a` from the MinGW
+  toolchain is used instead.
+- The script refuses to build when a runtime DLL is missing and prints the
+  `fetch-win-deps.ps1` command to stage it.
 - If `windres` is not on `PATH`, pass a toolchain whose `bin` contains it.
-- The Linux cross-build still validates the windows-gnu target in CI; the native
-  script cannot be executed from this Linux workspace, so its syntax is shipped
-  for the user to run after rebooting into Windows.
+- The native Windows release is built and smoke-tested with the layout/wrapper harnesses;
+  the Linux cross-build remains available through `build-windows.sh`.

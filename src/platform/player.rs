@@ -1,4 +1,4 @@
-//! In-window media playback on top of libmpv.
+﻿//! In-window media playback on top of libmpv.
 //!
 //! libmpv owns the whole pipeline: demuxing, decoding, A/V sync, audio output (PipeWire /
 //! PulseAudio / ALSA) and seeking. Video frames are produced by mpv's *software* render API
@@ -94,11 +94,16 @@ extern "C" {
 
 /// Set from mpv's render-update callback. The callback runs on an mpv thread and is not allowed
 /// to call libmpv, so it only wakes the player thread through the command queue.
-static WAKE_TX: OnceLock<Sender<Cmd>> = OnceLock::new();
+///
+/// `Mutex<Option<..>>` instead of `OnceLock`: the engine thread releases its mpv core after a
+/// period of idleness, so the sender has to be replaceable when the next file opens.
+static WAKE_TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 
 extern "C" fn render_update_cb(_ctx: *mut c_void) {
-    if let Some(tx) = WAKE_TX.get() {
-        let _ = tx.send(Cmd::Wake);
+    if let Ok(slot) = WAKE_TX.lock() {
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(Cmd::Wake);
+        }
     }
 }
 
@@ -263,25 +268,39 @@ fn lock_shared() -> std::sync::MutexGuard<'static, Shared> {
     shared().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn send(cmd: Cmd) {
-    let tx = WAKE_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        let thread_tx = tx.clone();
-        // The player thread lives for the whole process: media sessions come and go through
-        // `loadfile`/`stop`, but destroying and recreating an mpv core per file would make the
-        // render context (and the audio device) churn.
-        if let Err(err) = std::thread::Builder::new()
-            .name("mpv-player".into())
-            .spawn(move || engine_loop(rx, thread_tx))
-        {
-            log::error!("player: failed to start mpv thread: {err}");
-        }
-        tx
-    });
-    let _ = tx.send(cmd);
+fn spawn_engine() -> Sender<Cmd> {
+    let (tx, rx) = mpsc::channel();
+    if let Err(err) = std::thread::Builder::new()
+        .name("mpv-player".into())
+        .spawn(move || engine_loop(rx))
+    {
+        log::error!("player: failed to start mpv thread: {err}");
+    }
+    tx
 }
 
-#[derive(Debug)]
+fn send(cmd: Cmd) {
+    let wants_engine = matches!(cmd, Cmd::Open(_));
+    let mut slot = WAKE_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        // Closing or changing the volume must not instantiate an idle mpv core.
+        if !wants_engine {
+            return;
+        }
+        *slot = Some(spawn_engine());
+    }
+    let sender = slot.as_ref().expect("just ensured").clone();
+    if sender.send(cmd.clone()).is_err() {
+        *slot = None;
+        if wants_engine {
+            let sender = spawn_engine();
+            *slot = Some(sender.clone());
+            let _ = sender.send(cmd);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum Cmd {
     Open(String),
     Toggle,
@@ -335,7 +354,8 @@ fn render_target(video: (u32, u32), dragging: bool) -> (u32, u32) {
     }
 }
 
-fn engine_loop(rx: mpsc::Receiver<Cmd>, _tx: Sender<Cmd>) {
+fn engine_loop(rx: mpsc::Receiver<Cmd>) {
+    log::warn!("player: full-view mpv engine started");
     let mpv = unsafe { mpv_create() };
     if mpv.is_null() {
         log::error!("player: mpv_create() returned null");
@@ -415,6 +435,7 @@ fn engine_loop(rx: mpsc::Receiver<Cmd>, _tx: Sender<Cmd>) {
         next_preview_at: Instant::now(),
     };
 
+    let mut idle_since = Instant::now();
     loop {
         let mut queued: Vec<Cmd> = Vec::new();
         // Keep this short while playing: `mpv_render_context_update` below is what actually
@@ -475,6 +496,7 @@ fn engine_loop(rx: mpsc::Receiver<Cmd>, _tx: Sender<Cmd>) {
         }
 
         if got_command {
+            idle_since = Instant::now();
             poll(&mut engine);
         }
 
@@ -507,12 +529,20 @@ fn engine_loop(rx: mpsc::Receiver<Cmd>, _tx: Sender<Cmd>) {
                 render_frame(&mut engine);
             }
         }
+        if engine.opened_at.is_none()
+            && Instant::now().duration_since(idle_since) > Duration::from_secs(5)
+        {
+            // No file has been open for a while: release the mpv core instead of keeping a
+            // second idle media pipeline alive for the rest of the process lifetime.
+            break;
+        }
     }
 
     unsafe {
         mpv_render_context_free(render);
         mpv_terminate_destroy(mpv);
     }
+    log::warn!("player: full-view mpv engine released after idle");
 }
 
 fn handle_command(engine: &mut Engine, cmd: Cmd) {
@@ -960,7 +990,7 @@ fn display_title(path: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub fn open(window: &AppWindow, path: &str, title: &str, kind: &str) {
+pub fn open(window: &AppWindow, path: &str, title: &str, _kind: &str) {
     // Voice/audio/video-note playback is inline in the bubble. This full-screen player is only
     // for regular videos (and archived media that has no row to play into).
     window.set_player_compact(false);
@@ -1099,7 +1129,7 @@ fn lock_inline() -> std::sync::MutexGuard<'static, InlineShared> {
     inline_shared().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum InlineCmd {
     Open {
         chat_id: i64,
@@ -1116,26 +1146,45 @@ enum InlineCmd {
     Wake,
 }
 
-static INLINE_WAKE_TX: OnceLock<Sender<InlineCmd>> = OnceLock::new();
+static INLINE_WAKE_TX: Mutex<Option<Sender<InlineCmd>>> = Mutex::new(None);
 
 extern "C" fn inline_update_cb(_ctx: *mut c_void) {
-    if let Some(tx) = INLINE_WAKE_TX.get() {
-        let _ = tx.send(InlineCmd::Wake);
+    if let Ok(slot) = INLINE_WAKE_TX.lock() {
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(InlineCmd::Wake);
+        }
     }
 }
 
+fn spawn_inline_engine() -> Sender<InlineCmd> {
+    let (tx, rx) = mpsc::channel();
+    if let Err(err) = std::thread::Builder::new()
+        .name("mpv-inline".into())
+        .spawn(move || inline_loop(rx))
+    {
+        log::error!("inline player: failed to start thread: {err}");
+    }
+    tx
+}
+
 fn inline_send(cmd: InlineCmd) {
-    let tx = INLINE_WAKE_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        if let Err(err) = std::thread::Builder::new()
-            .name("mpv-inline".into())
-            .spawn(move || inline_loop(rx))
-        {
-            log::error!("inline player: failed to start thread: {err}");
+    let wants_engine = matches!(cmd, InlineCmd::Open { .. });
+    let mut slot = INLINE_WAKE_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        if !wants_engine {
+            return;
         }
-        tx
-    });
-    let _ = tx.send(cmd);
+        *slot = Some(spawn_inline_engine());
+    }
+    let sender = slot.as_ref().expect("just ensured").clone();
+    if sender.send(cmd.clone()).is_err() {
+        *slot = None;
+        if wants_engine {
+            let sender = spawn_inline_engine();
+            *slot = Some(sender.clone());
+            let _ = sender.send(cmd);
+        }
+    }
 }
 
 struct InlineEngine {
@@ -1149,6 +1198,7 @@ struct InlineEngine {
 }
 
 fn inline_loop(rx: mpsc::Receiver<InlineCmd>) {
+    log::warn!("player: inline mpv engine started");
     let mpv = unsafe { mpv_create() };
     if mpv.is_null() {
         log::error!("inline player: mpv_create failed");
@@ -1209,6 +1259,7 @@ fn inline_loop(rx: mpsc::Receiver<InlineCmd>) {
         next_poll: Instant::now(),
     };
 
+    let mut idle_since = Instant::now();
     loop {
         let mut queued = Vec::new();
         match rx.recv_timeout(Duration::from_millis(20)) {
@@ -1220,15 +1271,25 @@ fn inline_loop(rx: mpsc::Receiver<InlineCmd>) {
             queued.push(cmd);
         }
         let mut latest_seek: Option<f64> = None;
+        let mut got_command = false;
         for cmd in queued {
             match cmd {
                 InlineCmd::Wake => {}
-                InlineCmd::Seek(seconds) => latest_seek = Some(seconds),
-                cmd => inline_handle(&mut engine, cmd),
+                InlineCmd::Seek(seconds) => {
+                    latest_seek = Some(seconds);
+                    got_command = true;
+                }
+                cmd => {
+                    got_command = true;
+                    inline_handle(&mut engine, cmd);
+                }
             }
         }
         if let Some(seconds) = latest_seek {
             inline_seek_to(&mut engine, seconds);
+        }
+        if got_command {
+            idle_since = Instant::now();
         }
 
         let now = Instant::now();
@@ -1249,12 +1310,20 @@ fn inline_loop(rx: mpsc::Receiver<InlineCmd>) {
                 engine.force_until = None;
             }
         }
+        if engine.opened_at.is_none()
+            && Instant::now().duration_since(idle_since) > Duration::from_secs(5)
+        {
+            // The bubble/voice clip is closed and the core has been idle for a while: release
+            // the render context and mpv handle. Opening the next clip lazily recreates it.
+            break;
+        }
     }
 
     unsafe {
         mpv_render_context_free(render);
         mpv_terminate_destroy(mpv);
     }
+    log::warn!("player: inline mpv engine released after idle");
 }
 
 fn inline_handle(engine: &mut InlineEngine, cmd: InlineCmd) {
@@ -1306,6 +1375,7 @@ fn inline_handle(engine: &mut InlineEngine, cmd: InlineCmd) {
         }
         InlineCmd::Stop => {
             command(engine.mpv, &["stop"]);
+            engine.opened_at = None;
             let mut s = lock_inline();
             s.active = false;
             s.playing = false;
@@ -1657,3 +1727,4 @@ pub fn close(_window: &AppWindow) {}
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn set_volume(_window: &AppWindow, _volume: i32) {}
+

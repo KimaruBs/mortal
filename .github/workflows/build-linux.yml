@@ -1,0 +1,38 @@
+name: build-linux
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    env:
+      MORTAL_API_ID: ${{ secrets.MORTAL_API_ID }}
+      MORTAL_API_HASH: ${{ secrets.MORTAL_API_HASH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig1-dev libfreetype6-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+            libdbus-1-dev libssl-dev zlib1g-dev
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: bash build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mortal-linux-x86_64
+          path: dist-linux/
+          if-no-files-found: error

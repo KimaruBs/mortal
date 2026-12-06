@@ -2045,8 +2045,6 @@ dependencies = [
 [[package]]
 name = "i-slint-backend-winit"
 version = "1.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d170c0918bd38f3afd3dcced2056f8741b8652867ab2554d58a47ad870eab09"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -3062,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "mortal"
-version = "0.9.19"
+version = "0.9.20"
 dependencies = [
  "arboard",
  "chrono",

@@ -11,9 +11,32 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+
+    // Private credentials live in a Rust source file, not in a separate runtime env file:
+    //   src/private_credentials.rs  (gitignored, local build only)
+    //       pub const API_ID: Option<i32> = Some(...);
+    //       pub const API_HASH: Option<&str> = Some("...");
+    // Build copies it into OUT_DIR so the normal crate compiles it without declaring a
+    // module for a file that does not exist in a clean public checkout. CI/public builds
+    // omit the file; app.rs then falls back to TG_API_ID / TG_API_HASH at runtime.
+    let private = manifest_dir.join("src").join("private_credentials.rs");
+    println!("cargo:rerun-if-changed={}", private.display());
+    let generated = PathBuf::from(std::env::var("OUT_DIR").unwrap())
+        .join("private_credentials.rs");
+    if private.is_file() {
+        std::fs::copy(&private, &generated).expect("copy private_credentials.rs");
+    } else {
+        std::fs::write(
+            &generated,
+            "pub const API_ID: Option<i32> = None;\n\
+             pub const API_HASH: Option<&str> = None;\n",
+        )
+        .expect("write empty private_credentials.rs");
+    }
+
     slint_build::compile("ui/main.slint").expect("Slint UI failed to compile");
 
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let default_lib_dir = manifest_dir.join("tdlib").join("lib");
     let lib_dir = std::env::var_os("TDJSON_LIB_DIR")
         .map(PathBuf::from)
@@ -89,6 +112,8 @@ fn main() {
     }
 
     println!("cargo:rerun-if-env-changed=TDJSON_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=MORTAL_API_ID");
+    println!("cargo:rerun-if-env-changed=MORTAL_API_HASH");
     println!("cargo:rerun-if-changed=ui/main.slint");
     println!("cargo:rerun-if-changed=ui/chats.slint");
     println!("cargo:rerun-if-changed=ui/conversation.slint");

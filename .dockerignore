@@ -1,0 +1,8 @@
+target
+dist-linux
+dist-win
+dist-win-natural
+tdlib/bin
+mpv-win/*.dll
+.git
+*.zip

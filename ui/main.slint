@@ -70,9 +70,11 @@ export component AppWindow inherits Window {
     in property <[ChatItem]> forward_items: [];
     in property <string> forward_message_id: "";
     in-out property <int> open_chat_scroll_token: 0;
-    in-out property <length> open_chat_jump_offset: 40px;
-    in-out property <int> open_chat_jump_index: -1;
+    in-out property <int> open_chat_capture_token: 0;
+    in-out property <string> open_chat_restore_message_id: "";
+    in-out property <length> open_chat_restore_offset: 40px;
     in-out property <bool> chat_follow_bottom: true;
+    in-out property <bool> open_chat_window_at_live_end: true;
     in-out property <string> draft_text: "";
     in-out property <string> editing_message_id: "";
     in-out property <string> reply_to_id: "";
@@ -112,17 +114,17 @@ export component AppWindow inherits Window {
     callback inline_seek_begin(string);
     callback inline_seek_at(string, float, float, float);
     callback composer_paste();
-    callback composer_paste_text(int, int);
     callback composer_check_clipboard();
     in-out property <bool> open_chat_clipboard_has_text: false;
-    in-out property <int> open_chat_composer_caret_request: -1;
     callback inline_stop();
     callback scroll_position(length, length, int);
     callback load_newer_messages();
     callback date_preset(int);
     callback row_visible(string);
-    callback row_anchor(string, length);
-    callback scroll_anchor_reset();
+    callback row_anchor(int, string, length, length);
+    callback anchor_settled();
+    callback scroll_state(length, length, length, bool, bool, bool, bool);
+    callback jump_to_latest();
 
     in property <bool> showing_settings: false;
     default-font-family: "Mortal Sans Emoji";
@@ -174,6 +176,7 @@ export component AppWindow inherits Window {
     callback send_message();
     callback attach_clicked();
     callback load_older_messages();
+    callback scrollbar_paging(int);
     callback open_settings();
     callback close_settings();
     callback notifications_changed(bool);
@@ -220,10 +223,6 @@ export component AppWindow inherits Window {
     callback profile_tab_changed(int);
     callback profile_chat_clicked(string);
     callback load_more_chats();
-    in-out property <int> anchor_capture_token: 0;
-    public function capture_scroll_anchor() {
-        anchor_capture_token += 1;
-    }
     callback chat_visible_range(int, int);
     callback open_archive();
     callback close_archive();
@@ -232,14 +231,23 @@ export component AppWindow inherits Window {
     // Forwarded from ConversationView: real measured height of a message row.
 
     if screen == Screens.connecting: Rectangle {
-        Text {
-            text: "Connecting\u{2026}";
-            color: Theme.text;
-            font-size: 18px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            width: 100%;
-            height: 100%;
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            Text {
+                text: "Connecting\u{2026}";
+                color: Theme.text;
+                font-size: 18px;
+                horizontal-alignment: center;
+            }
+            if status_message != "": Text {
+                text: status_message;
+                color: Theme.text-muted;
+                font-size: 12px;
+                horizontal-alignment: center;
+                max-width: 520px;
+                wrap: word-wrap;
+            }
         }
     }
 
@@ -396,7 +404,7 @@ export component AppWindow inherits Window {
             pinned_index: open_chat_pinned_index;
             pinned_total: open_chat_pinned_total;
             follow_bottom <=> root.chat_follow_bottom;
-            jump_index <=> root.open_chat_jump_index;
+            window_at_live_end <=> root.open_chat_window_at_live_end;
             chat_initial: open_chat_initial;
             has_chat_avatar: open_chat_has_avatar;
             chat_avatar: open_chat_avatar;
@@ -411,6 +419,9 @@ export component AppWindow inherits Window {
             editing: editing_message_id != "";
             reply_preview: root.reply_preview;
             scroll_token <=> open_chat_scroll_token;
+            capture_token <=> open_chat_capture_token;
+            restore_message_id <=> open_chat_restore_message_id;
+            restore_offset <=> open_chat_restore_offset;
             draft_text <=> draft_text;
             send_clicked => { send_message(); }
             attach_clicked => { attach_clicked(); }
@@ -422,17 +433,15 @@ export component AppWindow inherits Window {
             inline_seek_begin(id) => { root.inline_seek_begin(id); }
             inline_seek_at(id, x, y, size) => { root.inline_seek_at(id, x, y, size); }
             composer_paste => { root.composer_paste(); }
-            composer_paste_text(cursor, anchor) => { root.composer_paste_text(cursor, anchor); }
             composer_check_clipboard => { root.composer_check_clipboard(); }
             composer_clipboard_has_text <=> root.open_chat_clipboard_has_text;
-            composer_caret_request <=> root.open_chat_composer_caret_request;
-            anchor_capture_token <=> root.anchor_capture_token;
             scroll_position(y, height, count) => { root.scroll_position(y, height, count); }
             date_preset(days) => { root.date_preset(days); }
             row_visible(id) => { root.row_visible(id); }
-            row_anchor(id, offset) => { root.row_anchor(id, offset); }
-            scroll_anchor_reset => { root.scroll_anchor_reset(); }
-            jump_offset <=> root.open_chat_jump_offset;
+            row_anchor(index, id, offset, height) => { root.row_anchor(index, id, offset, height); }
+            anchor_settled => { root.anchor_settled(); }
+            scroll_state(y, h, visible, follow, pending, user, restore) => { root.scroll_state(y, h, visible, follow, pending, user, restore); }
+            jump_to_latest => { root.jump_to_latest(); }
             scrolled_near_bottom => { root.load_newer_messages(); }
             edit_requested(id) => { root.message_edit(id); }
             delete_requested(id) => { root.message_delete(id); }
@@ -451,6 +460,7 @@ export component AppWindow inherits Window {
             pinned_next => { root.pinned_next(); }
             cancel_edit => { root.cancel_edit(); }
             scrolled_near_top => { load_older_messages(); }
+            scrollbar_page(dir) => { root.scrollbar_paging(dir); }
             closed => { close_chat(); }
         }
 
@@ -746,3 +756,4 @@ export component AppWindow inherits Window {
         volume_changed(value) => { root.player_volume_changed(value); }
     }
 }
+

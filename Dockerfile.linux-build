@@ -1,0 +1,28 @@
+# Linux build container used by build-linux.ps1 on Windows without WSL.
+# It runs the same build-linux.sh as a native Linux checkout, so the produced
+# binary links against the bundled TDLib/libmpv and a normal Debian Rust toolchain.
+FROM rust:bookworm
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libfontconfig1-dev \
+    libfreetype6-dev \
+    libx11-dev \
+    libxcb1-dev \
+    libxcb-render0-dev \
+    libxcb-shape0-dev \
+    libxcb-xfixes0-dev \
+    libxkbcommon-dev \
+    libxkbcommon-x11-dev \
+    libwayland-dev \
+    libgl1-mesa-dev \
+    libegl1-mesa-dev \
+    libgles2-mesa-dev \
+    libdbus-1-dev \
+    libssl-dev \
+    zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+CMD ["bash", "build-linux.sh"]

@@ -746,6 +746,10 @@ impl Chats {
             .call("getChat", json!({ "chat_id": chat_id }), Duration::from_secs(5))
             .await
             .ok()?;
+        if chat.get("@type").and_then(Value::as_str) == Some("error") {
+            log::debug!("getChat({chat_id}) failed: {chat}");
+            return None;
+        }
         let scopes = self.scope_mutes().await;
 
         let mut title = chat.get("title").and_then(Value::as_str).unwrap_or("").to_string();

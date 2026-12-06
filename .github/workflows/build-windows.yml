@@ -1,0 +1,38 @@
+name: build-windows
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      MORTAL_API_ID: ${{ secrets.MORTAL_API_ID }}
+      MORTAL_API_HASH: ${{ secrets.MORTAL_API_HASH }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+      - name: Add GNU Rust target
+        run: rustup target add x86_64-pc-windows-gnu
+      - name: Stage runtime DLLs from the last release
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "mortal-runtime.zip"
+          Invoke-WebRequest -Uri "https://github.com/KimaruBs/mortal/releases/download/v0.9.19/mortal-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "mortal-runtime")
+          .\fetch-win-deps.ps1 -FromDir (Join-Path $env:RUNNER_TEMP "mortal-runtime")
+      - name: Build
+        shell: pwsh
+        run: .\build-windows.ps1 -MinGWBin "C:\msys64\mingw64\bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mortal-windows-x86_64
+          path: dist-win-natural/
+          if-no-files-found: error

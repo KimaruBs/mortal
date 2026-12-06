@@ -150,7 +150,7 @@ async fn step_for_state(
     parameters_set: &mut bool,
 ) -> Option<AuthStep> {
     let state_type = state.get("@type").and_then(Value::as_str)?;
-    log::debug!("authorization state: {state_type}");
+    log::info!("authorization state: {state_type}");
 
     let step = match state_type {
         "authorizationStateWaitTdlibParameters" => {

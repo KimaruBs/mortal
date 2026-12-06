@@ -1,6 +1,6 @@
 ﻿[package]
 name = "mortal"
-version = "0.9.19"
+version = "0.9.20"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Mortal: a lightweight native Telegram client (Rust + Slint + TDLib)"
@@ -70,3 +70,9 @@ strip = true
 [patch.crates-io]
 windows-targets = { path = "vendor/windows-targets" }
 windows-targets-048 = { package = "windows-targets", path = "vendor/windows-targets-048" }
+# Local fix: on Windows with a non-US keyboard layout (e.g. ru-RU), winit reports
+# Ctrl+C/V/X/A with empty `text`; Slint's winit backend dropped those events, so text
+# fields never received clipboard shortcuts. The vendored crate falls back to
+# `text_with_all_modifiers()`.
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
+
