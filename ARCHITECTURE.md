@@ -46,7 +46,8 @@ keys and shows the setup error screen; CI supplies its own keys through reposito
   endless "Connecting…".
 - `%APPDATA%\Mortal\logs\mortal.log` receives the same log as stderr (8 MiB rotation). Auth
   and TDLib connection state changes are logged at `info`, so an unresolved connection has a
-  trace instead of a silent spinner.
+  trace instead of a silent spinner. Rejected TDLib parameters / encryption-key errors become
+  a visible error screen, not a permanent "Connecting…".
 
 ## Chat window, paging and scrollbar
 

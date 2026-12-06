@@ -91,9 +91,11 @@ paths are remapped out of the binary. Output: `dist-win-natural\mortal.exe`.
   `tdlib/lib/libpthread.a` stub removed, runtime DLL preflight, path remapping).
 - Startup: missing credentials switch the UI to the error screen with a setup hint instead of
   staying on "Connecting…"; credentials come from `src/private_credentials.rs` (baked) or
-  `TG_API_ID`/`TG_API_HASH` env overrides. After 20 s on the connecting screen a
-  network/proxy/credentials hint is shown.
-- Mortal 0.9.20 native Windows release (warm account/data, built 2026-12-06 16:52:56):
+  `TG_API_ID`/`TG_API_HASH` env overrides. `setTdlibParameters` and
+  `checkDatabaseEncryptionKey` failures now return `AuthStep::Error` (with the TDLib message)
+  instead of looping on the spinner; after 20 s on the connecting screen a network/proxy hint
+  is also shown.
+- Mortal 0.9.20 native Windows release (warm account/data, built 2026-12-06 17:22:12):
   latest measured release sessions: `Vostok BYBIT Impulses` after a scrollbar drag through
   old pages 223.8 MiB WS / 250.6 private, 33 threads; private chat `Глеб` after clipboard
   editing 250.4 / 248.1, 35 threads. The previous 0.9.19 release measured 279 MiB WS / 286 MiB
@@ -127,11 +129,11 @@ paths are remapped out of the binary. Output: `dist-win-natural\mortal.exe`.
 
 ## One folder (2026-12-06)
 
-`C:\Users\Kirill\Mortal` is the single self-contained folder: `mortal.exe` (51,137,024 bytes),
+`C:\Users\Kirill\Mortal` is the single self-contained folder: `mortal.exe` (51,137,536 bytes),
 runtime DLLs, the full source (including `src/private_credentials.rs`), and `build.ps1`. Run
 the exe directly; rebuild in place with `powershell -ExecutionPolicy Bypass -File .\build.ps1`.
 There is no `local.env` or `%APPDATA%` credential file. SHA256 of the exe:
-`6A7FE044238B0B5CC3B8FE938992C58AF2730AFCCD10DEFEFC0A65ED9F578088`.
+`E1D6AC2B1FAB3C5F2B16852E9EFBCFAB5DAB764CF8739893BEED453B13164D8F`.
 
 Do not publish this folder or its exe: both contain personal API credentials. The older
 `mortal-0.9.20-win64-final.zip`/`mortal-0.9.20-src.zip` artifacts were removed because they

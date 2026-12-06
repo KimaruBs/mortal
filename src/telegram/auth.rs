@@ -155,8 +155,10 @@ async fn step_for_state(
     let step = match state_type {
         "authorizationStateWaitTdlibParameters" => {
             if !*parameters_set {
-                set_parameters(client, creds).await;
                 *parameters_set = true;
+                if let Err(err) = set_parameters(client, creds).await {
+                    return Some(AuthStep::Error(format!("TDLib parameters: {err}")));
+                }
             }
             AuthStep::Connecting
         }
@@ -173,7 +175,7 @@ async fn step_for_state(
                 )
                 .await
             {
-                log::warn!("checkDatabaseEncryptionKey failed: {err}");
+                return Some(AuthStep::Error(format!("database encryption key: {err}")));
             }
             AuthStep::Connecting
         }
@@ -204,7 +206,10 @@ async fn step_for_state(
     Some(step)
 }
 
-async fn set_parameters(client: &TdClient, creds: &AppCredentials) {
+async fn set_parameters(
+    client: &TdClient,
+    creds: &AppCredentials,
+) -> Result<(), String> {
     // The shape of `setTdlibParameters` changed across TDLib versions:
     //   - 1.8.0 .. 1.8.x: nested object `{"parameters": { ... }}` (encryption key is a separate
     //     `checkDatabaseEncryptionKey` call), see td_api.tl of that tag;
@@ -227,7 +232,7 @@ async fn set_parameters(client: &TdClient, creds: &AppCredentials) {
         "api_hash": creds.api_hash,
         "system_language_code": "en",
         "device_model": "Mortal Desktop",
-        "system_version": "Linux",
+        "system_version": std::env::consts::OS,
         "application_version": env!("CARGO_PKG_VERSION"),
     });
     let timeout = std::time::Duration::from_secs(15);
@@ -235,10 +240,17 @@ async fn set_parameters(client: &TdClient, creds: &AppCredentials) {
     // Modern TDLib: flat, `database_encryption_key` present (empty = unencrypted database).
     let mut modern = common.clone();
     modern["database_encryption_key"] = json!("");
+    let mut flat_error = String::new();
     match client.call("setTdlibParameters", modern, timeout).await {
-        Ok(value) if value.get("@type").and_then(Value::as_str) == Some("ok") => return,
-        Ok(value) => log::debug!("flat setTdlibParameters rejected: {value}"),
-        Err(err) => log::debug!("flat setTdlibParameters failed: {err}"),
+        Ok(value) if value.get("@type").and_then(Value::as_str) == Some("ok") => return Ok(()),
+        Ok(value) => {
+            flat_error = format!("flat setTdlibParameters rejected: {value}");
+            log::debug!("{flat_error}");
+        }
+        Err(err) => {
+            flat_error = format!("flat setTdlibParameters failed: {err}");
+            log::debug!("{flat_error}");
+        }
     }
 
     // Older TDLib (1.8.0): nested `parameters`, plus the fields that version still had.
@@ -249,9 +261,11 @@ async fn set_parameters(client: &TdClient, creds: &AppCredentials) {
         .call("setTdlibParameters", json!({ "parameters": legacy }), timeout)
         .await
     {
-        Ok(value) if value.get("@type").and_then(Value::as_str) == Some("ok") => {}
-        Ok(value) => log::error!("setTdlibParameters rejected: {value}"),
-        Err(err) => log::error!("setTdlibParameters failed: {err}"),
+        Ok(value) if value.get("@type").and_then(Value::as_str) == Some("ok") => Ok(()),
+        Ok(value) => Err(format!(
+            "{flat_error}; nested setTdlibParameters rejected: {value}"
+        )),
+        Err(err) => Err(format!("{flat_error}; nested setTdlibParameters failed: {err}")),
     }
 }
 

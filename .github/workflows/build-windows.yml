@@ -15,6 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: MINGW64
           update: true
@@ -28,9 +29,19 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/KimaruBs/mortal/releases/download/v0.9.19/mortal-windows-x86_64.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "mortal-runtime")
           .\fetch-win-deps.ps1 -FromDir (Join-Path $env:RUNNER_TEMP "mortal-runtime")
+      - name: Stage local API credentials
+        if: ${{ env.MORTAL_API_ID != '' && env.MORTAL_API_HASH != '' }}
+        shell: pwsh
+        run: |
+          $id = "$env:MORTAL_API_ID".Trim()
+          $hash = "$env:MORTAL_API_HASH".Trim()
+          @(
+            "pub const API_ID: Option<i32> = Some($id);",
+            "pub const API_HASH: Option<&str> = Some(`"$hash`");"
+          ) | Set-Content src/private_credentials.rs -Encoding ascii
       - name: Build
         shell: pwsh
-        run: .\build-windows.ps1 -MinGWBin "C:\msys64\mingw64\bin"
+        run: .\build-windows.ps1 -MinGWBin "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin"
       - uses: actions/upload-artifact@v4
         with:
           name: mortal-windows-x86_64

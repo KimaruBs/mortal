@@ -29,6 +29,11 @@ jobs:
             libdbus-1-dev libssl-dev zlib1g-dev
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+      - name: Stage local API credentials
+        if: ${{ env.MORTAL_API_ID != '' && env.MORTAL_API_HASH != '' }}
+        run: |
+          printf 'pub const API_ID: Option<i32> = Some(%s);\n' "$MORTAL_API_ID" > src/private_credentials.rs
+          printf 'pub const API_HASH: Option<&str> = Some("%s");\n' "$MORTAL_API_HASH" >> src/private_credentials.rs
       - name: Build
         run: bash build-linux.sh
       - uses: actions/upload-artifact@v4
